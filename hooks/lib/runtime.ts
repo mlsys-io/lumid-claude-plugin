@@ -246,9 +246,10 @@ export class Runtime {
   private heartbeat(): Heartbeat {
     return {
       terminal_id: this.terminalId,
-      name: plain(this.name, 80) || this.root.split('/').at(-1) || this.root,
+      name: plain(this.name, 80) || this.root.split('/').at(-1) || 'terminal',
       machine: this.machine,
-      project_dir: this.root.length <= 1024 ? this.root : '',
+      // The folder path stays on the machine until the person ties this terminal to a Lumid session.
+      project_dir: this.binding !== null && this.root.length <= 1024 ? this.root : '',
       claude_session_id: this.sessionId,
       ref: this.binding?.ref ?? '',
       state: this.state,

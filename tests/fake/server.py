@@ -134,7 +134,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.answer(MODE["status"], {"ret_code": 1000 + MODE["status"], "message": "no"})
                 if len(json.dumps(body)) > 8192:
                     return self.answer(413, {"error": "body is over 8 KB"})
-                if set(body) != HEARTBEAT or body["state"] not in STATES or not re.fullmatch(UUID, body["terminal_id"]) or not re.fullmatch(UUID, body["claude_session_id"]) or not re.fullmatch(r"/.{0,1023}", body["project_dir"]):
+                if set(body) != HEARTBEAT or body["state"] not in STATES or not re.fullmatch(UUID, body["terminal_id"]) or not re.fullmatch(UUID, body["claude_session_id"]) or not re.fullmatch(r"/.{0,1023}" if body["ref"] else "", body["project_dir"]):
                     return self.answer(400, {"error": "bad heartbeat"})
                 tid = body["terminal_id"]
                 if tid not in TERMINALS and len(TERMINALS) >= 50:

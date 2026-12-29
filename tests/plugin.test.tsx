@@ -55,9 +55,17 @@ test('the heartbeat has the shape of the contract and follows next_poll_sec', { 
   expect(beats).toHaveLength(4)
   expect(beats[0]?.auth).toBe(`Bearer ${TOKEN}`)
   expect(beats[0]?.body).toEqual({
-    terminal_id: expect.stringMatching(/^[0-9a-f-]{36}$/), name: 'proj', machine: 'box', project_dir: '/proj', claude_session_id: ID,
+    terminal_id: expect.stringMatching(/^[0-9a-f-]{36}$/), name: 'proj', machine: 'box', project_dir: '', claude_session_id: ID,
     ref: '', state: 'idle', plugin_version: '9.9.9', work: null,
   })
+})
+
+test('the folder path is sent only from a terminal tied to a Lumid session', { options: { token: TOKEN } }, async ($, on) => {
+  const binding = { ref: REF, app: 'workspace', experiment: 'a', workflow: '', cloneUrl: 'https://xp.io/me/workspace.git' }
+  const { calls, clock } = world(on, () => ({ status: 200, body: { next_poll_sec: 3, request: null } }), { [`bind:${ID}`]: binding })
+  await start($)
+  await clock.advance(2_000)
+  expect(calls.find(c => c.path === '/me/terminals/heartbeat')?.body).toMatchObject({ ref: REF, project_dir: '/proj' })
 })
 
 test('it backs off quietly while Lumid is down', { options: { token: TOKEN } }, async ($, on) => {

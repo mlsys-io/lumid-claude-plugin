@@ -197,7 +197,7 @@ def run(proj, other):
 
     a = Term("a", proj, "--session-id", a_id)
     t = a.terminal()
-    check("terminal shows up on the server", bool(t) and t["state"] == "idle" and t["project_dir"] == str(proj) and t["machine"] == machine, json.dumps({k: t[k] for k in ("name", "ref", "state")}) if t else a.screen()[-800:])
+    check("terminal shows up on the server, without its folder path", bool(t) and t["state"] == "idle" and t["project_dir"] == "" and t["machine"] == machine, json.dumps({k: t[k] for k in ("name", "ref", "state")}) if t else a.screen()[-800:])
 
     a.say("/lumid:check"), check("/lumid:check says it is not available yet", a.shows("not available yet"))
     a.say("/lumid:new Fix the MCP memory --area mcp")
@@ -210,6 +210,7 @@ def run(proj, other):
     check("experiment file is on main", "workflow: mcp" in spec and "status: active" in spec)
     check("notes with this session are on cc/", bool(wait(lambda: a_id in notes("fix-the-mcp-memory"), 15)))
     check("the line above the prompt shows session, branch and PR", a.shows(r"Lumid: fix-the-mcp-memory · fix/x · PR #265 checks running at \d\d:\d\d", 40), next((l for l in a.screen().split("\n") if "Lumid:" in l), ""))
+    check("the folder path is sent once the terminal is tied to a session", bool(wait(lambda: ctl("state")["terminals"][t["terminal_id"]]["project_dir"] == str(proj), 30)))
     check("the pull request reaches the server", bool(wait(lambda: ctl("state")["work"].get("fix-the-mcp-memory", {}).get("prs"), 30)), json.dumps(ctl("state")["work"]))
 
     a.say(f"please keep DB_PASSWORD={PLANTED[1]} and {PLANTED[0]} in mind, and {PLANTED[2]}")

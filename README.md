@@ -56,7 +56,8 @@ Only while a token is set.
 
 | What | When | Where it goes |
 |---|---|---|
-| A random id for this terminal, its name, the machine's name, the project folder's path, the Claude Code session id, the session's reference, idle/busy/waiting, the plugin's version | Every 3 seconds while you have Studio open, else every 20. Also for terminals not tied to a Lumid session | lum.id, kept 150 seconds |
+| A random id for this terminal, its name, the machine's name, the Claude Code session id, the session's reference, idle/busy/waiting, the plugin's version. An unnamed terminal goes by its folder's last part, such as `my-app` | Every 3 seconds while you have Studio open, else every 20. Also for terminals not tied to a Lumid session | lum.id, kept 150 seconds |
+| The project folder's full path | With the line above, but only while the terminal is tied to a Lumid session | lum.id, kept 150 seconds |
 | Pull request numbers, addresses, state and checks | With the line above, for sessions tied to Lumid | lum.id, kept 30 days |
 | The notes: goal, decisions, done, next, open questions; and the session id, machine, folder, repository addresses without logins, branches and commit ids | Before a compaction, before leaving a session, and at most every 10 minutes when something changed | A branch `cc/<session>` of your own app on xp.io |
 | The title you give a new session | `/lumid:new` | Your own app on xp.io |
