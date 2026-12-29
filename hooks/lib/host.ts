@@ -1,0 +1,43 @@
+// Everything this plugin may touch outside its own memory. register.tsx builds it from the hook's `$`; nothing else is reachable.
+import type { EngineInterface } from 'claude-code'
+
+type $ = EngineInterface
+
+export type Host = {
+  pluginRoot: string
+  home(): Promise<string | undefined>
+  claude(): Promise<string | undefined>
+  http: Pick<$['http'], 'fetch'>
+  process: { run(argv: readonly string[], init: NonNullable<Parameters<$['process']['run']>[1]>): ReturnType<$['process']['run']> }
+  fs: Pick<$['fs'], 'exists'> & {
+    read(path: string): Promise<string>
+    remove(path: string): Promise<void>
+    stat(path: string): Promise<{ size: number }>
+  }
+  store: {
+    get(key: string): Promise<unknown>
+    held(key: string): Promise<{ value: unknown; version: number }>
+    set(key: string, value: unknown): Promise<void>
+    delete(key: string): Promise<void>
+    take(key: string, version: number): Promise<boolean>
+    keys(): Promise<string[]>
+  }
+  clock: {
+    now(): Promise<number>
+    sleep(ms: number): Promise<void>
+    after(ms: number, fn: () => void): void
+    every(ms: number, fn: () => void): void
+  }
+  session: {
+    id(): Promise<string>
+    root(): Promise<string>
+    state(): Promise<'idle' | 'busy' | 'waiting'>
+    transcriptPath(): Promise<string>
+    messages(args: { last: number } | { id: string }): Promise<readonly { role: string; text: string; toolUses: readonly { tool: string; input: Record<string, unknown> }[] }[] | null>
+    redact(text: string): Promise<string>
+    load(id: string): Promise<{ id?: string | undefined; skip?: string | undefined }>
+  }
+  complete: $['model']['complete']
+  ask(question: string, options: readonly string[]): Promise<string>
+  log(text: string, to?: 'debug'): void
+}

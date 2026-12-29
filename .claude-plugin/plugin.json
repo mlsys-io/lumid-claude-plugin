@@ -1,0 +1,37 @@
+{
+  "name": "lumid",
+  "version": "0.1.0",
+  "description": "Keeps short working notes of your Claude Code sessions in your Lumid Workspace app, and opens a session here when you press its button in Lumid Studio.",
+  "author": { "name": "Lumid" },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "token": {
+      "type": "string",
+      "title": "Lumid token",
+      "description": "A lum.id token with the scopes mcp and xp:git. Create one from the Claude Code button in Lumid Studio. Kept in secure storage.",
+      "sensitive": true,
+      "required": false
+    },
+    "app": {
+      "type": "string",
+      "title": "Workspace app",
+      "description": "The Lumid app that holds your sessions.",
+      "default": "workspace",
+      "required": false
+    },
+    "lumid_url": {
+      "type": "string",
+      "title": "Lumid address",
+      "description": "Change this only for testing.",
+      "default": "https://lum.id",
+      "required": false
+    },
+    "xp_url": {
+      "type": "string",
+      "title": "Lumid git address",
+      "description": "Change this only for testing.",
+      "default": "https://xp.io",
+      "required": false
+    }
+  }
+}

@@ -1,0 +1,636 @@
+import type { Binding, View } from '../../types'
+import { Api, ApiError, nextDelay, weight } from './api'
+import type { Heartbeat, Terminal, Work } from './api'
+import type { Repo } from './git'
+import { GitError, readRepo, Workspace } from './git'
+import { GitHub, githubRepo } from './github'
+import type { PrInfo } from './github'
+import type { Host } from './host'
+import type { Notes, Row } from './notes'
+import { parseNotes, parseReply, renderBody, SCHEMA, SECTIONS, SYSTEM, transcript } from './notes'
+import { isCloneUrl, isSafeBase, isSlug, parseRef, plain, quote, slugify } from './refs'
+import { assertClean, clean, MASK, SecretError } from './secrets'
+import type { Outcome, Running } from './swap'
+import { Swapper } from './swap'
+
+const SAVE_EVERY = 10 * 60_000
+const HOUSEKEEPING = 15_000
+
+export type Settings = { token: string; app: string; lumidUrl: string; xpUrl: string }
+
+type Snapshot = { sessionId: string; binding: Binding; rows: readonly Row[]; root: string; repos: readonly Repo[]; prs: readonly PrInfo[]; at: string }
+type Pending = { sessionId: string; root: string; binding: Binding }
+
+/** Lumid keeps 200 characters. Half a command is worse than none, so a longer one is only shown in the terminal. */
+export function shorten(reason: string): string {
+  if (reason.length <= 200) return reason
+  const at = reason.indexOf('Run: ')
+  return at > 0 && at < 160 ? `${reason.slice(0, at)}The command is in the terminal.` : reason.slice(0, 200)
+}
+
+export class Runtime {
+  machine = ''
+  version = ''
+  home = ''
+  terminalId = ''
+  sessionId = ''
+  root = ''
+  name = ''
+  binding: Binding | null = null
+  api: Api | null = null
+  swapper: Swapper
+
+  private failures = 0
+  private isRejected = false
+  /** Requests seen: null while one is being answered, then its answer, since Lumid may hand the same one out again. */
+  private requests = new Map<string, Outcome | null>()
+  private rows: readonly Row[] = []
+  private isDirty = false
+  private lastSummary = 0
+  private saving: Promise<void> = Promise.resolve()
+  private saveProblem = ''
+  private folders = new Set<string>()
+  private seenPrs = new Set<string>()
+  private repos: Repo[] = []
+  private prs: PrInfo[] = []
+  private prsAsOf = 0
+  private prsDue = 0
+  private pending: string | null = null
+  private state: 'idle' | 'busy' | 'waiting' = 'idle'
+  private spaces = new Map<string, Workspace>()
+  private listed: string[] = []
+  private shown = ''
+  private isKeeping = false
+
+  constructor(readonly host: Host, readonly settings: Settings, private readonly show: (view: View) => Promise<void>) {
+    this.swapper = new Swapper({
+      resolve: ref => this.need().call('GET', `/me/refs/resolve?ref=${encodeURIComponent(ref)}`, undefined, 5_000),
+      machine: '',
+      xpUrl: settings.xpUrl,
+      here: async () => ({ sessionId: await host.session.id(), root: await host.session.root(), state: await this.readState() }),
+      running: () => this.running(),
+      save: () => this.saveBounded(8_000),
+      load: id => host.session.load(id),
+      opened: async t => {
+        if (t.experiment !== '') await this.bind(t.sessionId, { ref: `experiment:${t.app}/${t.experiment}`, app: t.app, experiment: t.experiment, workflow: '', cloneUrl: t.cloneUrl })
+        await this.adopt()
+      },
+      notice: async text => { this.pending = text; await this.draw() },
+      sleep: ms => host.clock.sleep(ms),
+      now: () => host.clock.now(),
+    })
+  }
+
+  // ---- start
+
+  /** Why Lumid is off, or null when it can work. */
+  get problem(): string | null {
+    if (this.settings.token === '') return 'No Lumid token is set. Run /plugin, choose lumid, and enter the token from the Claude Code button in Lumid Studio.'
+    if (!isSafeBase(this.settings.lumidUrl) || !isSafeBase(this.settings.xpUrl)) return 'The Lumid address in the plugin settings must start with https://.'
+    if (!isSlug(this.settings.app)) return 'The Workspace app in the plugin settings is not a valid app name.'
+    return null
+  }
+
+  async start(terminalId: string): Promise<void> {
+    const { host } = this
+    this.terminalId = terminalId
+    if (this.problem !== null) return
+    this.api = new Api(host, this.settings.lumidUrl, this.settings.token)
+    this.home = (await host.home()) ?? ''
+    this.version = String((JSON.parse(await host.fs.read(`${host.pluginRoot}/.claude-plugin/plugin.json`)) as { version?: unknown }).version ?? '')
+    const uname = await host.process.run(['uname', '-n'], { cwd: '/', timeoutMs: 3_000 }).catch(() => null)
+    this.machine = plain(uname?.stdout, 100)
+    this.swapper = new Swapper({ ...this.swapper.deps, machine: this.machine })
+    this.lastSummary = await host.clock.now()
+    await this.adopt()
+    this.pollIn(0)
+    host.clock.every(HOUSEKEEPING, () => void this.housekeeping())
+    void this.housekeeping()
+    host.clock.after(20_000, () => void this.catchUp())
+  }
+
+  private need(): Api {
+    if (this.api === null) throw new ApiError(0)
+    return this.api
+  }
+
+  private async readState(): Promise<'idle' | 'busy' | 'waiting'> {
+    return this.host.session.state()
+  }
+
+  /** Called when the session in this terminal is, or may be, another one than before. */
+  async adopt(): Promise<void> {
+    const id = await this.host.session.id()
+    if (id === this.sessionId) return
+    this.sessionId = id
+    this.root = await this.host.session.root()
+    this.name = ''
+    this.rows = []
+    this.isDirty = false
+    this.saveProblem = ''
+    this.folders = new Set([this.root])
+    this.seenPrs = new Set()
+    this.repos = []
+    this.prs = []
+    this.prsAsOf = 0
+    this.prsDue = 0
+    this.binding = ((await this.host.store.get(`bind:${id}`)) as Binding | undefined) ?? null
+    await this.draw()
+    if (this.binding !== null) void this.save(false)
+  }
+
+  async bind(sessionId: string, binding: Binding): Promise<void> {
+    const old = (await this.host.store.get(`bind:${sessionId}`)) as Binding | undefined
+    await this.host.store.set(`bind:${sessionId}`, { ...binding, workflow: binding.workflow || (old?.workflow ?? '') })
+  }
+
+  /** This conversation continues the named experiment, when it is the person's own. */
+  follow(args: string): void {
+    const ref = parseRef(args.trim().split(/\s+/)[0])
+    if (this.api === null || ref?.kind !== 'experiment') return
+    const id = this.sessionId
+    void (async () => {
+      const a = (await this.need().call('GET', `/me/refs/resolve?ref=${encodeURIComponent(ref.text)}`, undefined, 5_000)) as Record<string, unknown>
+      if (a.is_owner !== true || a.ref !== ref.text || !isCloneUrl(a.clone_url, this.settings.xpUrl, ref.app) || id !== this.sessionId) return
+      if (this.binding !== null && this.binding.experiment !== ref.id) this.saveBeforeLeaving()
+      await this.bind(id, { ref: `experiment:${ref.app}/${ref.id}`, app: ref.app, experiment: ref.id, workflow: '', cloneUrl: a.clone_url })
+      this.sessionId = ''
+      await this.adopt()
+    })().catch(() => {})
+  }
+
+  // ---- what happens in the session. These run inside hooks, so they only remember and return.
+
+  turnEnded(): void {
+    if (this.api === null) return
+    void (async () => {
+      this.rows = await this.host.session.messages({ last: 60 }).then(r => r ?? this.rows)
+      this.isDirty = true
+      this.prsDue = Math.min(this.prsDue, (await this.host.clock.now()) + 5_000)
+    })().catch(() => {})
+  }
+
+  toolRan(tool: string, input: Record<string, unknown>, output: string): void {
+    if (this.api === null) return
+    const path = input.file_path
+    if (typeof path === 'string' && path.startsWith('/') && (tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit')) this.addFolder(path.slice(0, path.lastIndexOf('/')) || '/')
+    const command = input.command
+    if (tool !== 'Bash' || typeof command !== 'string') return
+    for (const m of command.slice(0, 4_000).matchAll(/(?:^|[;&|\s])(?:cd|git -C)\s+(\/[A-Za-z0-9_./+@-]+)/g)) this.addFolder(m[1] ?? '')
+    if (/\bgh\s+pr\s+create\b/.test(command)) {
+      for (const m of output.slice(-4_000).matchAll(/https:\/\/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/pull\/(\d{1,7})\b/g)) this.seenPrs.add(`${m[1]}#${m[2]}`)
+    }
+    if (/\bgit\b.*\bpush\b|\bgh\s+pr\b/.test(command)) this.prsDue = 0
+  }
+
+  private addFolder(dir: string): void {
+    this.folders.delete(dir)
+    this.folders.add(dir)
+    if (this.folders.size > 12) for (const old of this.folders) if (old !== this.root) { this.folders.delete(old); break }
+  }
+
+  /** Before a compaction, a /clear, or the person's own /resume. Works on a copy, so nothing waits for it. */
+  saveBeforeLeaving(rows?: readonly Row[]): void {
+    if (rows !== undefined) { this.rows = rows.slice(-60); this.isDirty = true }
+    if (this.isDirty && this.binding !== null) void this.save(true)
+  }
+
+  /** At exit there is about a second in all. Most often that is too short for a model call, so the summary is left for the next start. */
+  async end(remainingMs: number): Promise<void> {
+    if (this.api === null) return
+    const ms = Math.min(20_000, remainingMs - 300)
+    if (ms < 100) return
+    const work: Promise<unknown>[] = []
+    const isOnline = this.failures === 0
+    if (this.isDirty && this.binding !== null) {
+      const pending: Pending = { sessionId: this.sessionId, root: this.root, binding: this.binding }
+      await this.host.store.set(`pending:${this.sessionId}`, pending).catch(() => {})
+      if (isOnline) {
+        const isLong = ms > 10_000
+        work.push(this.save(isLong, ms).then(async () => { if (isLong && !this.isDirty) await this.host.store.delete(`pending:${pending.sessionId}`) }))
+      }
+    }
+    if (isOnline) work.push(this.api.call('DELETE', `/me/terminals/${this.terminalId}`, undefined, Math.min(ms, 800)).catch(() => {}))
+    if (work.length > 0) await Promise.race([Promise.allSettled(work), this.host.clock.sleep(ms).catch(() => {})])
+  }
+
+  // ---- heartbeat
+
+  private pollIn(seconds: number): void {
+    this.host.clock.after(seconds * 1_000, () => void this.poll())
+  }
+
+  private async poll(): Promise<void> {
+    let asked: unknown
+    try {
+      await this.adopt()
+      const root = await this.host.session.root()
+      if (root !== this.root) { this.root = root; this.addFolder(root) } // the person's own /cd
+      this.state = await this.readState()
+      const beat = this.heartbeat()
+      for (const v of [beat.name, beat.machine, beat.project_dir, ...(beat.work?.prs.map(p => p.url) ?? [])]) assertClean(v, { entropy: false })
+      const answer = (await this.need().call('POST', '/me/terminals/heartbeat', beat)) as { next_poll_sec?: unknown; request?: unknown }
+      asked = answer.next_poll_sec
+      this.failures = 0
+      this.isRejected = false
+      this.onRequest(answer.request)
+    } catch (error) {
+      const status = error instanceof ApiError ? error.status : 0
+      this.failures = Math.max(this.failures + 1, weight(status))
+      this.isRejected = status === 401 || status === 403
+    }
+    await this.draw().catch(() => {})
+    this.pollIn(nextDelay(this.failures, asked))
+  }
+
+  private heartbeat(): Heartbeat {
+    return {
+      terminal_id: this.terminalId,
+      name: plain(this.name, 80) || this.root.split('/').at(-1) || this.root,
+      machine: this.machine,
+      project_dir: this.root.length <= 1024 ? this.root : '',
+      claude_session_id: this.sessionId,
+      ref: this.binding?.ref ?? '',
+      state: this.state,
+      plugin_version: this.version,
+      work: this.work(),
+    }
+  }
+
+  private work(): Work | null {
+    if (this.binding === null || this.prsAsOf === 0) return null
+    return {
+      prs: this.prs.map(({ repo, number, state, checks, url }) => ({ repo, number, state, checks, url })),
+      preview_url: null,
+      as_of: new Date(this.prsAsOf).toISOString(),
+    }
+  }
+
+  private onRequest(raw: unknown): void {
+    if (typeof raw !== 'object' || raw === null) return
+    const { id, ref } = raw as { id?: unknown; ref?: unknown }
+    // The id goes into an address, so it is checked too. Anything else in the request is not read.
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id) ) return
+    const known = this.requests.get(id)
+    if (known === null) return
+    if (known !== undefined) { void this.answer(id, known); return }
+    this.requests.set(id, null)
+    for (const old of this.requests.keys()) if (this.requests.size > 50) this.requests.delete(old)
+    void this.swapper.open(id, ref).then(outcome => {
+      this.requests.set(id, outcome)
+      if (outcome.status === 'refused') this.host.log(`Lumid asked to open another session here. ${outcome.reason}`)
+      return this.answer(id, outcome)
+    }).catch(() => {})
+  }
+
+  private async answer(id: string, outcome: Outcome): Promise<void> {
+    const body = { status: outcome.status, reason: shorten(outcome.reason) }
+    for (let i = 0; i < 3; i++) {
+      try { await this.need().call('POST', `/me/terminals/${this.terminalId}/requests/${id}`, body); return } catch (error) {
+        if (error instanceof ApiError && error.status >= 400 && error.status < 500) return
+        await this.host.clock.sleep(2_000 * (i + 1))
+      }
+    }
+  }
+
+  private async running(): Promise<Running[]> {
+    const own = await this.host.claude()
+    for (const exe of own ? [own, 'claude'] : ['claude']) {
+      const r = await this.host.process.run([exe, 'agents', '--json', '--all'], { cwd: '/', timeoutMs: 5_000 }).catch(() => null)
+      if (r === null || r.exitCode !== 0) continue
+      const list: unknown = JSON.parse(r.stdout)
+      if (!Array.isArray(list)) break
+      return list.map(x => ({ sessionId: String(x.sessionId ?? ''), kind: String(x.kind ?? ''), id: String(x.id ?? ''), name: String(x.name ?? ''), pid: Number(x.pid ?? 0) }))
+    }
+    throw new Error('cannot list the open sessions')
+  }
+
+  // ---- branch, commit, pull requests, and the save every ten minutes
+
+  private async housekeeping(): Promise<void> {
+    if (this.isKeeping) return
+    this.isKeeping = true
+    try {
+      const now = await this.host.clock.now()
+      const id = this.sessionId
+      if (this.name === '') this.name = (await this.running().catch(() => [])).find(r => r.sessionId === id)?.name ?? ''
+      if (this.binding !== null && now >= this.prsDue) {
+        const found = new Map<string, Repo>()
+        for (const dir of this.folders) {
+          const repo = await readRepo(this.host, dir)
+          if (repo) found.set(repo.dir, repo)
+        }
+        const repos = [...found.values()]
+        const prs = await new GitHub(this.host).read(repos, this.seenPrs)
+        if (id !== this.sessionId) return
+        this.repos = repos
+        if (prs !== null) { this.prs = prs; this.prsAsOf = await this.host.clock.now() }
+        this.prsDue = now + (prs === null ? 600_000 : prs.some(p => p.checks === 'running') ? 60_000 : 300_000)
+      }
+      await this.draw()
+      if (this.isDirty && this.binding !== null && now - this.lastSummary >= SAVE_EVERY && this.failures === 0) await this.save(true)
+    } catch { /* the next round tries again */ } finally { this.isKeeping = false }
+  }
+
+  // ---- notes
+
+  private space(b: Binding): Workspace {
+    let ws = this.spaces.get(b.app)
+    if (!ws) {
+      if (!isSlug(b.app) || !isCloneUrl(b.cloneUrl, this.settings.xpUrl, b.app) || !this.home.startsWith('/')) throw new GitError('the app address is not valid')
+      ws = new Workspace(this.host, `${this.home}/.lumid/workspaces/${b.app}`, b.cloneUrl, this.settings.xpUrl, this.settings.token, this.terminalId.slice(0, 8))
+      this.spaces.set(b.app, ws)
+    }
+    return ws
+  }
+
+  private async saveBounded(ms: number): Promise<void> {
+    if (!this.isDirty || this.binding === null) return
+    await Promise.race([this.save(true), this.host.clock.sleep(ms).catch(() => {})]) // it goes on from its own copy if time runs out
+  }
+
+  /** One save at a time in this terminal. Never throws. */
+  save(withModel: boolean, timeoutMs?: number): Promise<void> {
+    if (this.binding === null) return Promise.resolve()
+    const snap: Snapshot = {
+      sessionId: this.sessionId, binding: this.binding, rows: this.rows, root: this.root, repos: this.repos, prs: this.prs, at: new Date().toISOString(),
+    }
+    if (withModel) this.isDirty = false
+    this.saving = this.saving.then(async () => {
+      try {
+        const isSummed = await this.write(snap, withModel, timeoutMs)
+        if (withModel && !isSummed && snap.sessionId === this.sessionId) this.isDirty = true
+        this.saveProblem = ''
+      } catch (error) {
+        if (withModel && snap.sessionId === this.sessionId) this.isDirty = true
+        // Being offline is not worth a word. A stop by the secret filter is.
+        this.saveProblem = error instanceof SecretError ? 'notes not saved: possible secret' : ''
+        this.host.log(`notes not saved: ${error instanceof Error ? error.message : 'unknown'}`, 'debug')
+      }
+      if (withModel) this.lastSummary = await this.host.clock.now()
+    }).catch(() => {})
+    return this.saving
+  }
+
+  private async write(snap: Snapshot, withModel: boolean, timeoutMs?: number): Promise<boolean> {
+    const ws = this.space(snap.binding)
+    const { experiment, workflow } = snap.binding
+    const base = await ws.readNotes(experiment, await ws.fetch(timeoutMs), workflow)
+    const sections = withModel && snap.rows.length > 0 ? await this.summarize(base, snap.rows) : null
+    const mine: Notes = {
+      ...base,
+      sections: sections ?? base.sections,
+      workflow: base.workflow || workflow,
+      claude_sessions: [{ id: snap.sessionId, machine: this.machine, project_dir: snap.root, last_used: snap.at }],
+      repos: snap.repos.filter(r => r.remote !== '' && r.branch !== '').map(r => ({
+        remote: r.remote, branch: r.branch, head: r.head, preview_url: null,
+        prs: snap.prs.filter(p => p.repo === githubRepo(r.remote) && p.branch === r.branch).map(p => p.number),
+      })),
+      updated_at: snap.at,
+    }
+    await ws.saveNotes(mine, base, { ...(timeoutMs === undefined ? {} : { timeoutMs }) })
+    return sections !== null || snap.rows.length === 0
+  }
+
+  private async summarize(base: Notes, rows: readonly Row[]): Promise<Notes['sections'] | null> {
+    const redact = (t: string) => this.host.session.redact(t)
+    // Filtered on the way in, so the model never sees a secret to repeat, and again on the way out.
+    const messages = await clean(redact, transcript(rows))
+    const notes = await clean(redact, renderBody(base.sections))
+    const reply = await this.host.complete({
+      model: 'haiku', system: SYSTEM, schema: SCHEMA, maxTokens: 2_000, effort: 'low', timeoutMs: 45_000,
+      prompt: `<notes>\n${notes}\n</notes>\n\n<messages>\n${messages}\n</messages>`,
+    })
+    if (!reply.isAnswered) return null
+    const sections = parseReply(reply.text)
+    if (sections === null) return null
+    for (const name of SECTIONS) sections[name] = (await Promise.all(sections[name].map(line => clean(redact, line)))).filter(l => l.replaceAll(MASK, '').trim() !== '')
+    return sections
+  }
+
+  /** Sessions that ended before their notes were summed up, in this folder and not open anywhere. */
+  private async catchUp(): Promise<void> {
+    try {
+      const { host } = this
+      const keys = (await host.store.keys()).filter(k => k.startsWith('pending:')).slice(-5)
+      if (keys.length === 0 || this.failures > 0) return
+      const open = new Set((await this.running()).map(r => r.sessionId))
+      for (const key of keys) {
+        const held = await host.store.held(key)
+        const p = held.value as Pending | undefined
+        if (!p || p.root !== this.root) continue
+        const isOurs = p.sessionId === this.sessionId
+        if (!isOurs && open.has(p.sessionId)) continue
+        if (!(await host.store.take(key, held.version))) continue // one terminal takes it
+        const file = (await host.session.transcriptPath()).replace(/[^/]+$/, `${p.sessionId}.jsonl`)
+        if ((await host.fs.stat(file)).size > 200_000_000) continue
+        const rows = await host.session.messages({ id: p.sessionId })
+        if (rows === null) continue
+        await this.write({ sessionId: p.sessionId, binding: p.binding, rows: rows.slice(-60), root: p.root, repos: [], prs: [], at: new Date().toISOString() }, true)
+      }
+    } catch { /* the conversation itself is still saved by Claude Code */ }
+  }
+
+  // ---- the line above the prompt
+
+  private async draw(): Promise<void> {
+    const parts: string[] = []
+    if (this.isRejected) parts.push('the token was not accepted')
+    if (this.binding !== null) {
+      parts.push(this.binding.experiment)
+      const repo = this.repos.find(r => this.root === r.dir || this.root.startsWith(`${r.dir}/`)) ?? this.repos.at(-1)
+      if (repo?.branch) parts.push(plain(repo.branch, 60))
+      const time = new Date(this.prsAsOf)
+      for (const p of this.prs.slice(-2)) {
+        const isOlder = this.repos.some(r => githubRepo(r.remote) === p.repo && r.branch === p.branch && r.head !== p.head)
+        const checks = { passing: 'checks passing', failing: 'checks failing', running: 'checks running', none: 'no checks' }[p.checks]
+        parts.push(`PR #${p.number} ${p.state === 'open' ? '' : `${p.state}, `}${checks}${isOlder ? ' for an older commit' : ''} at ${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`)
+      }
+      if (this.saveProblem !== '') parts.push(this.saveProblem)
+    }
+    const view: View = { line: parts.length > 0 ? `Lumid: ${parts.join(' · ')}` : '', needsYou: this.binding !== null && this.state === 'waiting', pending: this.pending }
+    const text = JSON.stringify(view)
+    if (text === this.shown) return
+    this.shown = text
+    await this.show(view)
+  }
+
+  // ---- commands
+
+  private async appBinding(): Promise<Binding> {
+    const { app } = this.settings
+    const a = (await this.need().call('GET', `/me/refs/resolve?ref=${encodeURIComponent(`app:${app}`)}`, undefined, 5_000)) as Record<string, unknown>
+    if (a.is_owner !== true) throw new ApiError(403)
+    if (!isCloneUrl(a.clone_url, this.settings.xpUrl, app)) throw new GitError('the app address is not valid')
+    return { ref: '', app, experiment: '', workflow: '', cloneUrl: a.clone_url }
+  }
+
+  private explain(error: unknown): string {
+    if (error instanceof ApiError) {
+      if (error.status === 0 || error.status >= 500) return 'Lumid did not answer. Nothing was changed. Your session goes on as usual.'
+      if (error.status === 401) return 'Lumid did not accept the token. Create a new one from the Claude Code button in Lumid Studio.'
+      if (error.status === 403) return `You do not own the app "${this.settings.app}", or the token lacks the mcp scope.`
+      if (error.status === 404) return `Lumid does not know the app "${this.settings.app}". Install Workspace first, or set the app name in the plugin settings.`
+      return error.message
+    }
+    if (error instanceof SecretError) return `Not sent: ${error.message}.`
+    if (error instanceof GitError) return `That did not work: ${error.message}.`
+    return 'That did not work.'
+  }
+
+  private async ask(question: string, options: string[]): Promise<string> {
+    return this.host.ask(question, options).catch(() => '')
+  }
+
+  async command(name: string, args: string): Promise<string> {
+    if (this.problem !== null) return this.problem
+    if (this.api === null) return 'Lumid is still starting. Try again in a moment.'
+    try {
+      if (name === 'sessions') return await this.sessions(args.trim())
+      if (name === 'new') return await this.create(args.trim())
+      if (name === 'done') return await this.done()
+      if (name === 'report') return await this.report(args.trim())
+      return `/lumid:${name} is not available yet. ${name === 'check' ? 'Run the tests here, or push and let CI run them.' : 'Start the app here to look at it.'}`
+    } catch (error) { return this.explain(error) }
+  }
+
+  private async sessions(pick: string): Promise<string> {
+    const app = await this.appBinding()
+    if (pick !== '') {
+      const id = /^\d+$/.test(pick) ? this.listed[Number(pick) - 1] : pick
+      if (id === undefined) return 'There is no session with that number. Run /lumid:sessions to see the list.'
+      const ref = parseRef(`experiment:${app.app}/${id}`)
+      if (ref === null) return 'That is not a session name.'
+      // This command must end before Claude Code can open another session.
+      this.host.clock.after(200, () => void this.swapper.open(`local-${ref.id}`, ref.text).then(o => {
+        if (o.status !== 'done' || o.reason !== '') this.host.log(o.reason)
+      }))
+      return `Opening ${ref.id}.`
+    }
+    const ws = this.space(app)
+    const heads = await ws.fetch()
+    const open = await this.need().call('GET', '/me/terminals').then(v => (v as { terminals?: Terminal[] }).terminals ?? [], () => [] as Terminal[])
+    const all = await Promise.all([...heads].filter(([b]) => b.startsWith('cc/') && isSlug(b.slice(3))).map(async ([b, sha]) => {
+      const source = await ws.read(sha, `notes/${b.slice(3)}.md`).catch(() => null)
+      try { return source === null ? null : parseNotes(source) } catch { return null }
+    }))
+    const rows = all.filter(n => n !== null).sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1)).slice(0, 30)
+    this.listed = rows.map(n => n.experiment)
+    if (rows.length === 0) return 'No sessions yet. Create one with /lumid:new <title>.'
+    return [
+      ...rows.map((n, i) => {
+        const last = n.claude_sessions[0]
+        const terminal = open.find(t => t.ref === `experiment:${app.app}/${n.experiment}`)
+        const where = this.binding?.experiment === n.experiment ? 'open here'
+          : terminal ? `open in ${plain(terminal.name, 60)} on ${plain(terminal.machine, 60)}`
+          : last ? `${plain(last.machine, 60)}:${plain(last.project_dir, 120)}` : 'not started'
+        return `${i + 1}. ${n.experiment}  ${plain(n.updated_at, 16).replace('T', ' ')}  ${where}`
+      }),
+      'Switch with /lumid:sessions <number or name>.',
+    ].join('\n')
+  }
+
+  private async create(args: string): Promise<string> {
+    const { host } = this
+    const m = /(?:^|\s)--area[= ]([^\s]+)/.exec(args)
+    const title = args.replace(m?.[0] ?? '', ' ').replace(/\s+/g, ' ').trim()
+    if (title === '') return 'Give it a title: /lumid:new <title> [--area <area>]'
+    if (title.length > 200) return 'The title is too long (200 characters at most).'
+    const wanted = slugify(title)
+    if (!isSlug(wanted)) return 'The title needs at least one letter or digit (a-z, 0-9).'
+    if ((await clean(t => host.session.redact(t), title)) !== title) return 'The title looks like it holds a password or key, so nothing was created.'
+
+    const app = await this.appBinding()
+    const ws = this.space(app)
+    const heads = await ws.fetch()
+    const main = heads.get('main')
+    if (main === undefined) return `The app "${app.app}" has no main branch yet.`
+    const areas = (await ws.list(main, 'workflows')).filter(f => f.endsWith('.yaml')).map(f => f.slice(0, -5)).filter(isSlug)
+    let area = m?.[1] ?? (areas.length === 1 ? areas[0] : undefined)
+    if (area === undefined && areas.length >= 2 && areas.length <= 4) {
+      area = await this.ask('Which area does this belong to?', areas)
+      if (area === '') return 'Nothing was created.'
+    }
+    if (area === undefined || !areas.includes(area)) {
+      return areas.length === 0 ? `The app "${app.app}" has no areas yet.` : `Name an area: /lumid:new ${title} --area <${areas.join(' | ')}>`
+    }
+
+    const root = await host.session.root()
+    const repo = await readRepo(host, root)
+    const taken = new Set((await ws.list(main, 'experiments')).map(f => f.replace(/\.yaml$/, '')))
+    const free = (used: Set<string>) => { let id = wanted; for (let i = 2; used.has(id) || heads.has(`cc/${id}`); i++) id = `${wanted}-${i}`; return id }
+    let id = free(taken)
+    const folder = repo === null ? '' : `${repo.dir}-wt-${id}`
+    const WITH = 'Create, with a worktree'
+    const HERE = 'Create, for this terminal'
+    const choice = await this.ask(
+      `Create the Lumid session "${title}" (${id}, area ${area})? This adds experiments/${id}.yaml to the app ${app.app}.${repo === null ? '' : ` A worktree would be ${folder}, on a new branch ${id} from the current commit.`} Go ahead?`,
+      repo === null ? [HERE, 'Cancel'] : [WITH, HERE, 'Cancel'],
+    )
+    if (choice !== WITH && choice !== HERE) return 'Nothing was created.'
+    if (choice === WITH && (await host.fs.exists(folder))) return `The folder ${folder} already exists, so nothing was created.`
+
+    await ws.publish('main', async now => {
+      const parent = now.get('main') ?? main
+      id = free(new Set((await ws.list(parent, 'experiments')).map(f => f.replace(/\.yaml$/, ''))))
+      const text = [
+        '# yaml-language-server: $schema=https://xp.io/schemas/app.v2.json',
+        `id: ${id}`, `title: ${JSON.stringify(title)}`, `workflow: ${area}`, `question: ${JSON.stringify(title)}`, 'status: active', 'versions: []', '',
+      ].join('\n')
+      assertClean(text, { entropy: false })
+      return ws.commit([parent], { [`experiments/${id}.yaml`]: text }, `new session: ${id}\n`)
+    })
+    const binding: Binding = { ref: `experiment:${app.app}/${id}`, app: app.app, experiment: id, workflow: area, cloneUrl: app.cloneUrl }
+
+    if (choice === HERE) {
+      if (this.binding !== null && this.isDirty) await this.saveBounded(8_000)
+      await this.bind(this.sessionId, binding)
+      this.binding = binding
+      this.lastSummary = 0 // a first summary at the next chance
+      this.prsDue = 0
+      void this.save(false)
+      await this.draw()
+      return `Created ${id}. This terminal now works on it.`
+    }
+    const made = await host.process.run(['git', '-C', repo?.dir ?? '', 'worktree', 'add', '-b', id, `${repo?.dir}-wt-${id}`], { cwd: '/', timeoutMs: 120_000 }).catch(() => null)
+    if (made === null || made.exitCode !== 0) return `Created ${id}, but git could not make the worktree. ${plain(made?.stderr, 300)}`
+    const next = crypto.randomUUID()
+    await this.bind(next, binding)
+    return `Created ${id}. Start it with:\ncd ${quote(`${repo?.dir}-wt-${id}`)} && claude --session-id ${next}`
+  }
+
+  private async done(): Promise<string> {
+    const b = this.binding
+    if (b === null) return 'This terminal is not working on a Lumid session.'
+    const YES = 'Finish it'
+    if ((await this.ask(`Finish the Lumid session ${b.experiment}? Its notes are merged to main and it is marked as concluded. Your code, branches and worktrees stay as they are. Finish it?`, [YES, 'Cancel'])) !== YES) return 'Nothing was changed.'
+    this.rows = await this.host.session.messages({ last: 60 }).then(r => r ?? this.rows)
+    await this.save(true)
+    if (this.saveProblem !== '') return `Not finished: ${this.saveProblem}.`
+    const ws = this.space(b)
+    await ws.publish('main', async heads => {
+      const main = heads.get('main')
+      const notes = heads.get(`cc/${b.experiment}`)
+      if (main === undefined || notes === undefined) throw new GitError('the notes are not on the server')
+      const spec = await ws.read(main, `experiments/${b.experiment}.yaml`)
+      const text = await ws.read(notes, `notes/${b.experiment}.md`)
+      if (spec === null || text === null) throw new GitError('the session is not in the app')
+      const ended = /^status:.*$/m.test(spec) ? spec.replace(/^status:.*$/m, 'status: concluded') : `${spec.replace(/\n*$/, '\n')}status: concluded\n`
+      return ws.commit([main, notes], { [`experiments/${b.experiment}.yaml`]: ended, [`notes/${b.experiment}.md`]: text }, `done: ${b.experiment}\n`)
+    })
+    await this.host.store.delete(`bind:${this.sessionId}`)
+    await this.host.store.delete(`pending:${this.sessionId}`)
+    this.binding = null
+    await this.draw()
+    return `Finished ${b.experiment}. Its notes are on main.`
+  }
+
+  private async report(text: string): Promise<string> {
+    if (text === '') return 'Say what went wrong: /lumid:report <what went wrong>'
+    const note = (await clean(t => this.host.session.redact(t), text)).slice(0, 2_000)
+    const YES = 'Send it'
+    if ((await this.ask(`Send this to Lumid, exactly as written here and nothing else? "${note}"`, [YES, 'Cancel'])) !== YES) return 'Nothing was sent.'
+    await this.need().call('POST', '/me/feedback', { app: this.settings.app, kind: 'wrong', label: 'problem report', note }, 5_000)
+    return 'Sent. Thank you.'
+  }
+}

@@ -1,0 +1,145 @@
+import { atom, read, update } from 'claude-code'
+import type { Register } from 'claude-code'
+
+import type { View } from '../types'
+import type { Host } from './lib/host'
+import { Runtime } from './lib/runtime'
+
+const EMPTY: View = { line: '', needsYou: false, pending: null }
+const view = atom({ plugin: 'lumid', key: 'view' } as const, EMPTY)
+const terminalId = atom({ plugin: 'lumid', key: 'terminalId' } as const, '')
+
+export const register: Register = (on, options) => {
+  let lumid: Runtime | null = null
+  const setting = (name: string, fallback: string) => {
+    const v = options[name]
+    return typeof v === 'string' && v.trim() !== '' ? v.trim() : fallback
+  }
+
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    if (!e.isInteractive || e.surface !== 'terminal') return started
+    const host: Host = {
+      pluginRoot: $.plugin.root,
+      home: () => $.env.get('HOME'),
+      claude: () => $.env.get('CLAUDE_CODE_EXECPATH'),
+      http: { fetch: (url, init) => $.http.fetch(url, init) },
+      process: { run: (argv, init) => $.process.run(argv, init) },
+      fs: {
+        exists: path => $.fs.exists(path),
+        read: path => $.fs.read(path),
+        remove: path => $.fs.remove(path),
+        stat: path => $.fs.stat(path),
+      },
+      store: {
+        get: key => $.store.get(key),
+        held: key => $.store.get(key, { isVersioned: true }),
+        set: async (key, value) => { await $.store.set(key, value) },
+        delete: async key => { await $.store.delete(key) },
+        take: async (key, version) => (await $.store.delete(key, { ifVersion: version })).isDeleted,
+        keys: () => $.store.keys(),
+      },
+      clock: {
+        now: () => $.clock.now(),
+        sleep: ms => $.clock.sleep(ms),
+        after: (ms, fn) => { $.clock.after(ms, fn) },
+        every: (ms, fn) => { $.clock.every(ms, fn) },
+      },
+      session: {
+        id: () => $.session.id(),
+        root: () => $.session.root(),
+        state: async () => (await $.session.info()).state?.status ?? 'idle',
+        transcriptPath: async () => (await $.session.info()).transcriptPath,
+        messages: async args => {
+          const rows = await $.session.messages(args)
+          return 'deny' in rows ? null : rows
+        },
+        redact: text => $.session.redact(text),
+        load: id => $.session.load({ id }),
+      },
+      complete: request => $.model.complete(request),
+      ask: (question, options) => $.ui.ask(question, { options, header: 'Lumid' }),
+      log: (text, to) => $.ui.log(text, to === undefined ? undefined : { to }),
+    }
+    const runtime = new Runtime(
+      host,
+      {
+        token: setting('token', ''),
+        app: setting('app', 'workspace'),
+        lumidUrl: setting('lumid_url', 'https://lum.id').replace(/\/+$/, ''),
+        xpUrl: setting('xp_url', 'https://xp.io').replace(/\/+$/, ''),
+      },
+      async v => { await update($, view, () => v) },
+    )
+    lumid = runtime
+    // Not awaited: the first prompt never waits for Lumid.
+    void (async () => {
+      const id = (await read($, terminalId)) || crypto.randomUUID()
+      await update($, terminalId, () => id)
+      await runtime.start(id)
+    })().catch(() => $.ui.log('Lumid could not start', { to: 'debug' }))
+    return started
+  })
+
+  on('turn.complete', ($, e, next) => {
+    if (e.agentId === undefined) lumid?.turnEnded()
+    return next(e)
+  })
+
+  on('tool.call', async ($, e, next) => {
+    const ran = await next(e)
+    try {
+      const output = 'text' in ran && typeof ran.text === 'string' ? ran.text : ''
+      lumid?.toolRan(e.tool, e as unknown as Record<string, unknown>, output)
+    } catch { /* only remembering folders and links */ }
+    return ran
+  })
+
+  on('session.compact', ($, e, next) => {
+    if (e.agentId === undefined && e.trigger !== 'precompute') lumid?.saveBeforeLeaving(e.messages)
+    return next(e)
+  })
+
+  on('session.load', ($, e, next) => {
+    lumid?.saveBeforeLeaving()
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear' || e.reason === 'resume') lumid?.saveBeforeLeaving()
+    else await lumid?.end(next.budget.remainingMs)
+    return next(e)
+  })
+
+  on('command.run', { command: ['lumid:sessions', 'lumid:new', 'lumid:check', 'lumid:preview', 'lumid:done', 'lumid:report'] }, async ($, e) => ({
+    text: lumid === null ? 'Lumid works in a terminal session only.' : await lumid.command(e.command.slice('lumid:'.length), e.args),
+  }))
+
+  // `/mcp__lumid__open experiment:…` is how a session goes on from saved notes in a new conversation or on another machine.
+  // An MCP prompt is no `command.run`: it is heard as the submitted text.
+  on('prompt.submit', ($, e, next) => {
+    const opened = /^\/mcp__lumid__open\s+(\S+)\s*$/.exec(e.text.slice(0, 300))
+    if (opened) lumid?.follow(opened[1] ?? '')
+    return next(e)
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const v = await read($, view)
+    if (e.props.hasSurvey || (v.line === '' && v.pending === null)) return next(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
+    if (v.pending !== null) {
+      return (
+        <Box gap="sm">
+          <Text>Lumid: {v.pending}</Text>
+          <Button key="cancel" label="Cancel" hotkey="0" onPress={() => { lumid?.swapper.cancel() }} />
+        </Box>
+      )
+    }
+    return (
+      <Box gap="sm">
+        <Text dimColor wrap="truncate-end">{v.line}</Text>
+        {v.needsYou && <Text color="warning">needs you</Text>}
+      </Box>
+    )
+  })
+}

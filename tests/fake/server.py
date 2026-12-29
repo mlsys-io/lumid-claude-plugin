@@ -1,0 +1,259 @@
+"""A small stand-in for lum.id and xp.io, for tests on this machine only.
+
+It serves contract 12.3 (terminals), section 7 (refs/resolve), POST /me/feedback, git over HTTP for one app, and a pretend
+model API. `/_test/*` routes play the part of the browser and of failures. Standard library only.
+
+    python3 -I server.py <port> <folder> <token>
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from base64 import b64encode
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+PORT, ROOT, TOKEN = int(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+BASE = f"http://127.0.0.1:{PORT}"
+BARE = ROOT / "git" / "me" / "workspace.git"
+LOCK = threading.Lock()
+TERMINALS, REQUESTS, ANSWERS, WORK, FEEDBACK = {}, {}, {}, {}, []
+MODE = {"down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0}
+UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+SLUG = r"[a-z0-9][a-z0-9_-]{0,62}"
+STATES = {"idle", "busy", "waiting"}
+HEARTBEAT = {"terminal_id", "name", "machine", "project_dir", "claude_session_id", "ref", "state", "plugin_version", "work"}
+
+
+def git(*args, **kw):
+    return subprocess.run(["git", "-C", str(BARE), *args], capture_output=True, text=True, **kw)
+
+
+def seed():
+    if BARE.exists():
+        return
+    BARE.mkdir(parents=True)
+    git("init", "-q", "--bare", "-b", "main", ".")
+    git("config", "http.receivepack", "true")
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    rows = ""
+    for path, text in {".xpcloud.yaml": "name: workspace\n", "workflows/mcp.yaml": "id: mcp\nname: MCP\n", "workflows/ui.yaml": "id: ui\nname: UI\n"}.items():
+        blob = git("hash-object", "-w", "--stdin", input=text).stdout.strip()
+        git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+    tree = git("write-tree").stdout.strip()
+    commit = git("commit-tree", tree, "-m", "start", env=env).stdout.strip()
+    git("update-ref", "refs/heads/main", commit)
+
+
+def resolve(ref):
+    m = re.fullmatch(rf"(app|experiment):({SLUG})(?:/({SLUG}))?", ref)
+    if not m or m[2] != "workspace":
+        return None
+    out = {
+        "ref": ref, "app": "workspace", "owner": "me", "is_owner": True, "clone_url": f"{BASE}/me/workspace.git",
+        "checkout": {"kind": "branch", "value": "main"}, "path": "", "studio_url": "", "session_id": None,
+    }
+    if m[1] == "experiment":
+        exp = m[3]
+        out["path"] = f"experiments/{exp}.yaml"
+        notes = git("show", f"cc/{exp}:notes/{exp}.md")
+        if notes.returncode == 0 and len(notes.stdout.encode()) <= 65536 and re.match(rf"---\nexperiment: {exp}\n", notes.stdout):
+            row = re.search(r"- \{id: (\S+), machine: (\S+), project_dir: (\S+), last_used", notes.stdout)
+            out.update(checkout={"kind": "branch", "value": f"cc/{exp}"}, path=f"notes/{exp}.md")
+            if row:
+                out.update(session_id=row[1], machine=row[2], project_dir=row[3])
+    return out
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self, code, body, kind="application/json", headers=()):
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(raw)))
+        for k, v in headers:
+            self.send_header(k, v)
+        try:
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the plugin gave up waiting, as it should
+
+    def handle_all(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if "chunked" in (self.headers.get("Transfer-Encoding") or ""):
+            body = b""
+            while size := int(self.rfile.readline().strip() or b"0", 16):
+                body += self.rfile.read(size)
+                self.rfile.readline()
+            self.rfile.readline()
+        else:
+            body = self.rfile.read(n) if n else b""
+        u = urlparse(self.path)
+        if u.path.startswith("/_test/"):
+            return self.control(u.path[7:], body)
+        if "/v1/messages" in u.path:
+            return self.model(body)
+        if MODE["slow"]:
+            time.sleep(MODE["slow"])
+        if MODE["down"]:
+            self.close_connection = True
+            return None
+        if "/workspace.git/" in u.path:
+            return self.serve_git(u, body)
+        with LOCK, open(ROOT / "received.log", "a") as f:
+            f.write(f"{time.time():.2f} {self.command} {self.path} {body.decode(errors='replace')}\n")
+        if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+            return self.answer(401, {"error": "token"})
+        return self.api(self.command, u, json.loads(body or b"{}"))
+
+    do_GET = do_POST = do_DELETE = do_HEAD = handle_all
+
+    def api(self, method, u, body):
+        path = u.path.removeprefix("/api/v1/me")
+        now = time.time()
+        with LOCK:
+            for tid in [t for t, v in TERMINALS.items() if now - v["_at"] > 150]:
+                del TERMINALS[tid]
+            if method == "GET" and path == "/refs/resolve":
+                r = resolve(parse_qs(u.query).get("ref", [""])[0])
+                return self.answer(200 if r else 404, r or {"error": "unknown ref"})
+            if method == "POST" and path == "/terminals/heartbeat":
+                if MODE["status"]:
+                    return self.answer(MODE["status"], {"ret_code": 1000 + MODE["status"], "message": "no"})
+                if len(json.dumps(body)) > 8192:
+                    return self.answer(413, {"error": "body is over 8 KB"})
+                if set(body) != HEARTBEAT or body["state"] not in STATES or not re.fullmatch(UUID, body["terminal_id"]) or not re.fullmatch(UUID, body["claude_session_id"]) or not re.fullmatch(r"/.{0,1023}", body["project_dir"]):
+                    return self.answer(400, {"error": "bad heartbeat"})
+                tid = body["terminal_id"]
+                if tid not in TERMINALS and len(TERMINALS) >= 50:
+                    return self.answer(409, {"error": "50 terminals"})
+                ref = body["ref"] if body["ref"] and resolve(body["ref"]) else ""  # one we cannot name is stored empty
+                work = body.pop("work")
+                TERMINALS[tid] = {**body, "ref": ref, "_at": now, "last_seen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}
+                if work and ref:
+                    exp = ref.split("/")[1]
+                    if work["as_of"] >= WORK.get(exp, {}).get("as_of", ""):
+                        WORK[exp] = work
+                req = REQUESTS.get(tid)
+                live = req and now - req["_at"] < 600
+                return self.answer(200, {"next_poll_sec": MODE["poll"], "request": {"id": req["id"], "ref": req["ref"]} if live else None})
+            if method == "GET" and path == "/terminals":
+                return self.answer(200, {"terminals": [{k: v for k, v in t.items() if k != "_at"} for t in TERMINALS.values()]})
+            if m := re.fullmatch(r"/terminals/([^/]+)/requests/([^/]+)", path):
+                if body.get("status") not in ("done", "refused", "cancelled"):
+                    return self.answer(400, {"error": "status"})
+                if m[2] in ANSWERS:  # the first answer counts, a repeat gets the same
+                    return self.answer(200, {"status": ANSWERS[m[2]]["status"]})
+                if REQUESTS.get(m[1], {}).get("id") != m[2]:
+                    return self.answer(404, {"error": "no such request"})
+                if MODE["forget"] > 0:  # the answer is lost on the way, so the same request comes again
+                    MODE["forget"] -= 1
+                    return self.answer(404, {"error": "lost"})
+                del REQUESTS[m[1]]
+                ANSWERS[m[2]] = {**body, "reason": body.get("reason", "")[:200], "at": now}
+                return self.answer(200, {"status": body["status"]})
+            if re.fullmatch(r"/terminals/[^/]+/open", path):
+                return self.answer(403, {"error": "browser only"})
+            if method == "DELETE" and (m := re.fullmatch(r"/terminals/([^/]+)", path)):
+                gone = REQUESTS.pop(m[1], None)
+                if gone:
+                    ANSWERS[gone["id"]] = {"status": "cancelled", "reason": "the terminal closed", "at": now}
+                return self.answer(200 if TERMINALS.pop(m[1], None) else 404, {"ok": True})
+            if method == "GET" and path == "/apps/workspace/work":
+                return self.answer(200, {"work": WORK})
+            if method == "POST" and path == "/feedback":
+                FEEDBACK.append(body)
+                return self.answer(200, {"ret_code": 0, "message": "ok", "data": {"id": "1"}})
+        return self.answer(404, {"error": "not found"})
+
+    def control(self, what, body):
+        q = json.loads(body or b"{}")
+        with LOCK:
+            if what == "open":  # the browser's button
+                rid = str(uuid.uuid4())
+                if old := REQUESTS.get(q["terminal_id"]):
+                    ANSWERS[old["id"]] = {"status": "cancelled", "reason": "replaced by a newer request", "at": time.time()}
+                REQUESTS[q["terminal_id"]] = {"id": rid, "ref": q["ref"], "_at": time.time()}
+                return self.answer(200, {"request_id": rid})
+            if what == "mode":
+                MODE.update(q)
+            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "feedback": FEEDBACK})
+
+    def serve_git(self, u, body):
+        if self.headers.get("Authorization") != "Basic " + b64encode(f"lumid:{TOKEN}".encode()).decode():
+            return self.answer(401, {}, headers=[("WWW-Authenticate", 'Basic realm="xp.io"')])
+        env = {
+            "PATH": os.environ["PATH"], "GIT_PROJECT_ROOT": str(ROOT / "git"), "GIT_HTTP_EXPORT_ALL": "1", "REQUEST_METHOD": self.command,
+            "PATH_INFO": u.path, "QUERY_STRING": u.query, "CONTENT_TYPE": self.headers.get("Content-Type", ""), "CONTENT_LENGTH": str(len(body)),
+            "REMOTE_USER": "me", "REMOTE_ADDR": "127.0.0.1", "HTTP_CONTENT_ENCODING": self.headers.get("Content-Encoding", ""),
+            "GIT_PROTOCOL": self.headers.get("Git-Protocol", ""),
+        }
+        out = subprocess.run(["git", "http-backend"], input=body, env=env, capture_output=True).stdout
+        head, _, payload = out.partition(b"\r\n\r\n")
+        fields = [line.split(": ", 1) for line in head.decode().split("\r\n") if ": " in line]
+        status = next((int(v.split()[0]) for k, v in fields if k == "Status"), 200)
+        kind = next((v for k, v in fields if k == "Content-Type"), "text/plain")
+        return self.answer(status, payload, kind)
+
+    def model(self, body):
+        """`SLOW` in the prompt takes 12 s. A notes request gets its own messages back plus a planted key: a careless model."""
+        if "count_tokens" in self.path:
+            return self.answer(200, {"input_tokens": 10})
+        q = json.loads(body)
+        system = json.dumps(q.get("system", ""))
+        last = q["messages"][-1]["content"]
+        last = last if isinstance(last, str) else " ".join(b.get("text", "") for b in last)
+        slow = False
+        if "You keep the working notes" in system:
+            with LOCK, open(ROOT / "model.log", "a") as f:
+                f.write(last + "\n=====\n")
+            kept = [line[2:] for line in last.split("## Done")[1].split("## Next")[0].split("\n") if line.startswith("- ")]
+            said = [line[6:] for line in last.split("\n") if line.startswith("user: ")]
+            planted = "sk-" + "ant-api03-" + "Zz9Yy8Xx7Ww6Vv5Uu4"
+            text = json.dumps({"goal": ["Test goal"], "decisions": [], "done": list(dict.fromkeys([*kept, *said]))[-8:], "next": [f"Use {planted} later"], "open_questions": []})
+        else:
+            slow = any("SLOW" in json.dumps(m) for m in q["messages"][-3:]) and "FAKE" not in json.dumps(q["messages"][-1])
+            text = "slow " * 40 if slow else "FAKE REPLY"
+        usage = {"input_tokens": 10, "output_tokens": 5}
+        message = {"id": f"msg_{uuid.uuid4().hex[:12]}", "type": "message", "role": "assistant", "model": q["model"], "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}
+        if not q.get("stream"):
+            return self.answer(200, {**message, "content": [{"type": "text", "text": text}], "stop_reason": "end_turn"})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        def event(kind, **rest):
+            self.wfile.write(f"event: {kind}\ndata: {json.dumps({'type': kind, **rest})}\n\n".encode())
+            self.wfile.flush()
+
+        try:
+            event("message_start", message=message)
+            event("content_block_start", index=0, content_block={"type": "text", "text": ""})
+            for piece in re.findall(r"\S+\s*", text):
+                event("content_block_delta", index=0, delta={"type": "text_delta", "text": piece})
+                if slow:
+                    time.sleep(0.3)
+            event("content_block_stop", index=0)
+            event("message_delta", delta={"stop_reason": "end_turn", "stop_sequence": None}, usage={"output_tokens": 5})
+            event("message_stop")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.close_connection = True
+
+
+if __name__ == "__main__":
+    seed()
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

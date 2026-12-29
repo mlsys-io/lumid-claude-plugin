@@ -1,0 +1,5 @@
+{
+  "name": "lumid",
+  "owner": { "name": "Lumid" },
+  "plugins": [{ "name": "lumid", "source": "./" }]
+}

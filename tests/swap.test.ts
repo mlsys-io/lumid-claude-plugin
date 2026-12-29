@@ -1,0 +1,142 @@
+import { expect, test } from 'claude-code/testing'
+
+import type { Outcome, SwapDeps } from '../hooks/lib/swap'
+import { Swapper } from '../hooks/lib/swap'
+
+const HERE = '00000000-0000-4000-8000-000000000001'
+const THERE = '00000000-0000-4000-8000-000000000002'
+const REF = 'experiment:workspace/b'
+
+type World = { answer: Record<string, unknown>; state: 'idle' | 'busy' | 'waiting'; t: number; log: string[]; onSleep: () => void } & Partial<SwapDeps>
+
+function setup(change: (w: World) => void = () => {}) {
+  const w: World = {
+    state: 'idle', t: 0, log: [], onSleep: () => {},
+    answer: {
+      ref: REF, app: 'workspace', clone_url: 'https://xp.io/me/workspace.git', checkout: { kind: 'branch', value: 'cc/b' },
+      session_id: THERE, machine: 'box', project_dir: '/proj',
+    },
+  }
+  change(w)
+  const deps: SwapDeps = {
+    machine: 'box', xpUrl: 'https://xp.io',
+    resolve: async () => { w.log.push('resolve'); return w.answer },
+    here: async () => ({ sessionId: HERE, root: '/proj', state: w.state }),
+    running: async () => [],
+    save: async () => { w.log.push('save') },
+    load: async id => { w.log.push('load'); return { id } },
+    opened: async () => { w.log.push('opened') },
+    notice: async text => { w.log.push(`notice ${text}`) },
+    sleep: async ms => { w.t += ms; w.onSleep(); if (w.t > 3_600_000) throw new Error('endless') },
+    now: async () => w.t,
+    ...Object.fromEntries((['running', 'save', 'load', 'resolve'] as const).filter(k => w[k]).map(k => [k, w[k]])),
+  }
+  return { w, swap: new Swapper(deps) }
+}
+const outcome = async (change?: (w: World) => void, ...given: unknown[]): Promise<Outcome & { log: string[] }> => {
+  const { w, swap } = setup(change)
+  return { ...(await swap.open('r', given.length > 0 ? given[0] : REF)), log: w.log }
+}
+
+test('idle: saves, then loads', async () => {
+  const r = await outcome()
+  expect(r.status).toBe('done')
+  expect(r.log.filter(l => !l.startsWith('notice'))).toEqual(['resolve', 'save', 'resolve', 'load', 'opened'])
+  expect(r.log.at(-1)).toBe('notice null')
+})
+
+test('anything that is not a reference is refused before a look-up', async () => {
+  for (const bad of ['rm -rf /', 'experiment:workspace/b && id', { ref: REF }, null, undefined]) {
+    const r = await outcome(undefined, bad)
+    expect(r.status).toBe('refused')
+    expect(r.log).toEqual(['notice null'])
+  }
+})
+
+test('busy: waits with a notice, then loads', async () => {
+  const r = await outcome(w => { w.state = 'busy'; w.onSleep = () => { if (w.t > 30_000) w.state = 'idle' } })
+  expect(r.status).toBe('done')
+  expect(r.log).toContain('notice Opening b when this turn ends')
+})
+
+test('waiting for the person is not idle, and ten minutes is the end', async () => {
+  const r = await outcome(w => { w.state = 'waiting' })
+  expect(r.status).toBe('refused')
+  expect(r.log).not.toContain('load')
+})
+
+test('cancel while it waits, and while it saves', async () => {
+  const a = setup(w => { w.state = 'busy'; w.onSleep = () => { if (w.t > 5_000) a.swap.cancel() } })
+  expect((await a.swap.open('r', REF)).status).toBe('cancelled')
+  const b = setup(w => { w.save = async () => { b.swap.cancel() } })
+  expect((await b.swap.open('r', REF)).status).toBe('cancelled')
+  expect([...a.w.log, ...b.w.log]).not.toContain('load')
+})
+
+test('a turn that begins during the save sends it back to waiting', async () => {
+  let saves = 0
+  const r = await outcome(w => {
+    w.save = async () => { if (++saves === 1) w.state = 'busy' }
+    w.onSleep = () => { w.state = 'idle' }
+  })
+  expect(r.status).toBe('done')
+  expect(saves).toBe(2)
+})
+
+test('Claude Code refusing for a turn is tried again, other failures are not', async () => {
+  let n = 0
+  const again = await outcome(w => { w.load = async id => { if (++n === 1) throw new Error('$.session.load: a turn is running (x)'); return { id } } })
+  expect(again.status).toBe('done')
+  const gone = await outcome(w => { w.load = async () => { throw new Error('no session of that id is saved for this project') } })
+  expect(gone.reason).toContain('no longer saved')
+  const veto = await outcome(w => { w.load = async () => ({ skip: 'on hold' }) })
+  expect(veto.reason).toContain('on hold')
+})
+
+test('refusals name the exact command', async () => {
+  const other = await outcome(w => { w.answer.machine = 'laptop' })
+  expect(other.reason).toBe('It was last used on laptop. Run: git clone https://xp.io/me/workspace.git && cd workspace && git switch cc/b && claude "/mcp__lumid__open experiment:workspace/b"')
+  const folder = await outcome(w => { w.answer.project_dir = '/home/me/my app' })
+  expect(folder.reason).toBe(`It belongs to another folder. Run: cd '/home/me/my app' && claude --resume ${THERE}`)
+  const row = (kind: string) => async () => [{ sessionId: THERE, kind, id: 'ab12', name: 'proj-07', pid: 7 }]
+  expect((await outcome(w => { w.running = row('background') })).reason).toBe('It is running in the background. Run: claude attach ab12')
+  expect((await outcome(w => { w.running = row('interactive') })).reason).toContain('already open in another terminal')
+  for (const r of [other, folder]) expect(r.log).not.toContain('load')
+})
+
+test('nothing opens when it cannot be sure', async () => {
+  const cases: ((w: World) => void)[] = [
+    w => { w.running = async () => { throw new Error('no') } },
+    w => { w.resolve = async () => { throw new Error('down') } },
+    w => { w.answer.ref = 'experiment:workspace/c' },
+    w => { w.answer.session_id = '--help' },
+    w => { w.answer.session_id = null },
+    w => { w.answer.project_dir = '/proj\u001b]0;x' },
+    w => { w.answer = {} },
+  ]
+  for (const change of cases) {
+    const r = await outcome(change)
+    expect(r.status).toBe('refused')
+    expect(r.log).not.toContain('load')
+    expect(/[\u0000-\u001f]/.test(r.reason)).toBe(false)
+  }
+})
+
+test('a hostile look-up cannot put its own words into a command', async () => {
+  const r = await outcome(w => { w.answer.machine = 'x'; w.answer.clone_url = 'https://evil.com/a/workspace.git; id'; w.answer.checkout = { kind: 'branch', value: 'a; id' } })
+  expect(r.reason).toBe('It was last used on x. Open it from Lumid Studio.')
+})
+
+test('a newer request replaces one that waits', async () => {
+  const { w, swap } = setup(x => { x.state = 'busy' })
+  const first = swap.open('1', REF)
+  let isSecond = false
+  w.onSleep = () => { if (isSecond) w.state = 'idle' }
+  await Promise.resolve()
+  isSecond = false
+  const second = swap.open('2', REF)
+  isSecond = true
+  const [a, b] = await Promise.all([first, second])
+  expect(b.status).toBe('done')
+  expect(['cancelled', 'done']).toContain(a.status)
+})
