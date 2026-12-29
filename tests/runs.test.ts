@@ -210,6 +210,16 @@ describe('check', () => {
     expect(check.report()).toContain('all passed')
     expect((await s.host.clock.now()) - from).toBeGreaterThan(60_000)
   })
+  test('the count per minute is outwaited in the words Lumid really uses, wherever it is met', async () => {
+    for (const tool of ['sandbox_create', 'sandbox_write_file', 'sandbox_exec', 'sandbox_process_list', 'sandbox_kill']) {
+      let left = 0
+      const s = service(c => (c.tool === tool && left++ < 2 ? 'runmesh: at most 120 requests a minute per key' : undefined))
+      const check = new Check(s.host, s.boxes, tree, [step('unit')])
+      await check.run(['cGFjaw=='], nothing)
+      expect(check.report()).toContain('all passed')
+      expect(s.live.size).toBe(0)
+    }
+  })
   test('a sandbox whose creation was never answered is found by its label and killed', async () => {
     const s = service(c => (c.tool === 'sandbox_create' ? 504 : undefined))
     const check = new Check(s.host, s.boxes, tree, [step('unit')])

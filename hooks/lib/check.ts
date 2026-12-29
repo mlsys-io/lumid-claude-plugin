@@ -74,12 +74,14 @@ export class Check {
       else {
         // Docker answers only root in the Docker template.
         const job = await boxes.start(id, s.run, { user: s.isDocker ? 'root' : 'user', cwd: REPO_DIR, env: { CI: 'true' } })
-        const until = (await host.clock.now()) + s.minutes * 60_000
+        const startedAt = await host.clock.now()
+        const until = startedAt + s.minutes * 60_000
         let state = { isRunning: true, exitCode: null as number | null, tail: '' }
         let isLate = false
         while (state.isRunning && !this.isStopped && !isLate) {
-          // All checks share 120 calls a minute.
-          await host.clock.sleep(Math.max(3, this.steps.length) * 1_000)
+          // All checks of all terminals share 120 calls a minute, so a long one is looked at less often.
+          const isLong = (await host.clock.now()) - startedAt > 60_000
+          await host.clock.sleep((isLong ? Math.max(10, 2 * this.steps.length) : Math.max(3, this.steps.length)) * 1_000)
           state = await boxes.look(id, job)
           isLate = (await host.clock.now()) > until
         }

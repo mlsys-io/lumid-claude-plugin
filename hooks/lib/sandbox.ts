@@ -79,7 +79,8 @@ export class Sandboxes {
     const text = result?.content?.[0]?.text
     if (result === undefined || result.isError === true) {
       const said = plain(result === undefined ? answer.error?.message : text, 300)
-      const code = /^([a-z_]{3,40}):/.exec(said)?.[1] ?? 'refused'
+      // The count per minute is refused one step earlier than the rest, under another name: "runmesh: at most 120 requests a minute".
+      const code = /at most \d+ requests a minute/.test(said) ? 'rate_limited' : /^([a-z_]{3,40}):/.exec(said)?.[1] ?? 'refused'
       throw new SandboxError(code, WORDS[code] ?? (said || 'Lumid refused it'))
     }
     if (typeof result.structuredContent === 'object' && result.structuredContent !== null) return result.structuredContent as Record<string, unknown>
