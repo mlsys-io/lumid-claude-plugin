@@ -1,6 +1,6 @@
 {
   "name": "lumid",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Keeps short working notes of your Claude Code sessions in your Lumid Workspace app, and opens a session here when you press its button in Lumid Studio.",
   "author": { "name": "Lumid" },
   "license": "Apache-2.0",
