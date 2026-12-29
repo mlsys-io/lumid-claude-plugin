@@ -28,6 +28,8 @@ export const register: Register = (on, options) => {
       fs: {
         exists: path => $.fs.exists(path),
         read: path => $.fs.read(path),
+        readBytes: async (path, offset, length) => (await $.fs.read(path, { as: 'bytes', offset, length })).base64,
+        write: (path, text) => $.fs.write(path, text),
         remove: path => $.fs.remove(path),
         stat: path => $.fs.stat(path),
       },

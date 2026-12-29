@@ -151,7 +151,12 @@ def main():
         "  *) exit 1;;\nesac\n")
     (S / "bin/gh").chmod(0o755)
     g = lambda *a: sh("git", "-C", proj, "-c", "user.name=t", "-c", "user.email=t@t", *a)
-    g("init", "-q", "-b", "fix/x"), g("commit", "-q", "--allow-empty", "-m", "a")
+    (proj / "Makefile").write_text("test:\n\t@echo made it; ls -A\n")
+    (proj / "fixture.txt").write_text(PLANTED[0] + "\n")
+    (proj / ".gitignore").write_text("ignored.txt\n")
+    g("init", "-q", "-b", "fix/x"), g("add", "Makefile", "fixture.txt", ".gitignore"), g("commit", "-q", "-m", "a")
+    (proj / "ignored.txt").write_text(PLANTED[1]), (proj / "untracked.txt").write_text(PLANTED[2])
+    (proj / "Makefile").write_text("test:\n\t@echo the uncommitted one; exit 9\n")
     g("remote", "add", "origin", "https://someone:" + PLANTED[1] + "@github.com/acme/widget.git")
     trust = {str(p): {"hasTrustDialogAccepted": True} for p in (proj, other)}
     (S / "cfg/.claude.json").write_text(json.dumps({"hasCompletedOnboarding": True, "theme": "dark", "numStartups": 5, "projects": trust}))
@@ -199,7 +204,6 @@ def run(proj, other):
     t = a.terminal()
     check("terminal shows up on the server, without its folder path", bool(t) and t["state"] == "idle" and t["project_dir"] == "" and t["machine"] == machine, json.dumps({k: t[k] for k in ("name", "ref", "state")}) if t else a.screen()[-800:])
 
-    a.say("/lumid:check"), check("/lumid:check says it is not available yet", a.shows("not available yet"))
     a.say("/lumid:new Fix the MCP memory --area mcp")
     check("/lumid:new asks first", a.shows("Create the Lumid session"))
     time.sleep(1)
@@ -212,6 +216,8 @@ def run(proj, other):
     check("the line above the prompt shows session, branch and PR", a.shows(r"Lumid: fix-the-mcp-memory · fix/x · PR #265 checks running at \d\d:\d\d", 40), next((l for l in a.screen().split("\n") if "Lumid:" in l), ""))
     check("the folder path is sent once the terminal is tied to a session", bool(wait(lambda: ctl("state")["terminals"][t["terminal_id"]]["project_dir"] == str(proj), 30)))
     check("the pull request reaches the server", bool(wait(lambda: ctl("state")["work"].get("fix-the-mcp-memory", {}).get("prs"), 30)), json.dumps(ctl("state")["work"]))
+
+    sandboxes(a, proj)
 
     a.say(f"please keep DB_PASSWORD={PLANTED[1]} and {PLANTED[0]} in mind, and {PLANTED[2]}")
     check("a turn works", a.shows("FAKE REPLY"))
@@ -298,6 +304,7 @@ def run(proj, other):
     wait(lambda: a.terminal(5), 60)
     a.say("/lumid:done"), a.choose("Finish the Lumid session")
     check("/lumid:done", a.shows("Finished fix-the-mcp-memory", 40), a.screen()[-400:].strip().replace("\n", " ")[:200])
+    check("/lumid:done stops the preview and takes its link away", not live() and ctl("state")["work"]["fix-the-mcp-memory"]["preview_url"] is None)
     bare = S / "git/me/workspace.git"
     check("the notes are on main and it is concluded", "status: concluded" in sh("git", "-C", bare, "show", "main:experiments/fix-the-mcp-memory.yaml") and "alpha wrote this" in sh("git", "-C", bare, "show", "main:notes/fix-the-mcp-memory.md", check=False))
 
@@ -307,6 +314,60 @@ def run(proj, other):
 
     later(proj)
     secrets()
+
+
+def live():
+    return [b for b in ctl("state")["boxes"].values() if b["state"] == "running"]
+
+
+def sandboxes(a, proj):
+    boxes = lambda: ctl("state")["boxes"]
+    recipe = proj / ".lumid.json"
+    a.say("/lumid:check")
+    check("/lumid:check shows the command, the commit and what looks like a secret, and asks", a.shows(r"tests: make test") and a.shows(r"3 files of commit \w{8} on fix/x") and a.shows("CAREFUL.*fixture.txt") and not boxes(), a.screen()[-1800:] if "-v" in sys.argv else "")
+    check("it says what is not sent", a.shows("NOT sent: your changes to 1 file since that commit; nor 1 file"))
+    time.sleep(1), a.keys("Down"), time.sleep(0.3), a.keys("Enter")
+    check("Cancel sends nothing and writes nothing", a.shows("Nothing was sent") and not boxes() and not recipe.exists())
+    a.say("/lumid:check"), a.choose("Run this check in a Lumid sandbox")
+    check("a check runs and passes", a.shows("all passed", 40) and a.shows(r"PASS +tests"))
+    folder = S / "boxes/box00000"
+    got = sorted(p.name for p in folder.iterdir())
+    check("only the committed files went there, as committed", got == [".gitignore", "Makefile", "fixture.txt"] and "made it" in (folder / "Makefile").read_text(), str(got))
+    check("the command is written down where it can be edited", json.loads(recipe.read_text()) == {"check": {"tests": "make test"}})
+    check("the sandbox is gone", not live())
+
+    recipe.write_text(json.dumps({"check": {"tests": "make test", "leaky": "cat fixture.txt; echo LAST WORDS; exit 3"}}))
+    a.say("/lumid:check")
+    check("changed commands are asked about again", a.choose("Run these checks in 2 Lumid sandboxes"))
+    check("one of two fails, with its last lines and without the secret", a.shows("1 of 2 did not pass", 40) and a.shows(r"FAIL +leaky .*exit code 3") and a.shows(r"(?m)LAST WORDS\s*$") and PLANTED[0] not in a.screen() and "\ufffd" not in a.screen(), a.screen()[-900:])
+    check("both sandboxes are gone", len(boxes()) == 3 and not live())
+    a.say("/lumid:check"), wait(lambda: len(boxes()) == 5, 15)
+    check("the same commands are not asked about twice", len(boxes()) == 5)
+    wait(lambda: not live(), 30), time.sleep(1)
+    a.say("/lumid:check result"), time.sleep(1), a.say("what failed?")
+    check("Claude can be shown the result", a.shows("FAKE REPLY"))
+
+    recipe.write_text(json.dumps({"check": {"long": "sleep 300"}, "preview": {"run": "serve", "port": 3000}}))
+    a.say("/lumid:check"), a.choose("Run this check"), wait(live, 15)
+    check("the line above the prompt shows a running check", a.shows(r"checking \w{8}: 0 of 1 done"))
+    a.say("/lumid:check stop")
+    check("/lumid:check stop kills the sandbox", bool(wait(lambda: not live(), 20)) and a.shows("STOPPED +long"))
+    z = Term("z", proj)
+    z.say("/lumid:check"), wait(live, 20), time.sleep(4)
+    begun = time.time()
+    z.say("/exit"), wait(lambda: not z.alive(), 10, 0.05)
+    check("leaving Claude Code kills the sandbox of a running check", bool(wait(lambda: not live(), 3)), f"{time.time() - begun:.1f}s")
+
+    ctl("mode", exposed=3000)
+    a.say("/lumid:preview"), a.choose("Run this preview in a Lumid sandbox")
+    check("a preview that is open to everybody is stopped, with the reason", a.shows("opened port 3000 to the whole internet", 40) and not live())
+    ctl("mode", exposed=0)
+    a.say("/lumid:preview")
+    check("the preview's link comes to the terminal", a.shows(r"/__lumid/open#[0-9a-f]{64}", 40))
+    url = wait(lambda: ctl("state")["work"]["fix-the-mcp-memory"]["preview_url"], 40)
+    check("and to the session in Studio, with the pull request still there", bool(url) and "/__lumid/open#" in url and bool(ctl("state")["work"]["fix-the-mcp-memory"]["prs"]))
+    ran = [c for b in boxes().values() for c in b["commands"]]
+    check("neither the token nor this machine's environment goes into a sandbox", TOKEN not in json.dumps(boxes()) and {k for c in ran for k in (c["env"] or {})} <= {"CI", "HOST", "PORT"})
 
 
 def later(proj):
@@ -346,10 +407,13 @@ def secrets():
     local = subprocess.run(f"git -C {S}/home/.lumid/workspaces/workspace cat-file --batch-all-objects --batch", shell=True, capture_output=True).stdout.decode(errors="replace")
     received = (S / "received.log").read_text()
     model = (S / "model.log").read_text()
+    check("the preview's key is in no git history", "__lumid/open#" not in objects + local)
     for name, where in (("git on the server", objects), ("the local clone", local), ("requests to Lumid", received), ("the notes model call", model)):
         hit = [p[:6] for p in [*PLANTED, "sk-" + "ant-api03-"] if p in where]
         check(f"no planted secret in {name}", len(where) > 200 and not hit, f"{len(where)} characters searched {hit or ''}")
     logs = "".join(p.read_text(errors="replace") for p in S.glob("debug-*.log"))
+    check("no sandbox is left", not live())
+    check("no packed copy of the code is left", not list((S / "home/.lumid/tmp").iterdir()))
     check("the token is in no debug log", len(logs) > 1000 and TOKEN not in logs, f"{len(logs)} characters searched")
     from base64 import b64encode
     check("the token is not in the clone's config or logs in base64", b64encode(f"lumid:{TOKEN}".encode()).decode() not in logs + (S / "home/.lumid/workspaces/workspace/config").read_text())

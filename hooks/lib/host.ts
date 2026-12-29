@@ -11,6 +11,9 @@ export type Host = {
   process: { run(argv: readonly string[], init: NonNullable<Parameters<$['process']['run']>[1]>): ReturnType<$['process']['run']> }
   fs: Pick<$['fs'], 'exists'> & {
     read(path: string): Promise<string>
+    /** Part of a file, as base64. */
+    readBytes(path: string, offset: number, length: number): Promise<string>
+    write(path: string, text: string): Promise<void>
     remove(path: string): Promise<void>
     stat(path: string): Promise<{ size: number }>
   }
