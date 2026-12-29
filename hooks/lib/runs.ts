@@ -4,7 +4,7 @@ import { Check } from './check'
 import { GitError } from './git'
 import type { Host } from './host'
 import type { Tree } from './pack'
-import { Packer, sentWords } from './pack'
+import { Packer, sentWords, without } from './pack'
 import type { Live } from './preview'
 import { exposed, Preview, PreviewError } from './preview'
 import type { Recipe, Step } from './recipe'
@@ -64,7 +64,7 @@ export class Runs {
    */
   private async prepare(kind: 'check' | 'preview'): Promise<{ tree: Tree; recipe: Recipe } | string> {
     const { host } = this.d
-    const tree = await this.packer.read(await host.session.root())
+    let tree = await this.packer.read(await host.session.root())
     const path = `${tree.dir}/${FILE}`
     let source: string | null = (await host.fs.exists(path)) ? await host.fs.read(path) : null
     const isNew = source === null
@@ -77,7 +77,8 @@ export class Runs {
     if (source === null || recipe === null || steps.length === 0) {
       return `There is no ${kind === 'check' ? 'test command' : 'preview'} for this repository yet. Write it in ${path}, for example:\n${EXAMPLE}`
     }
-    const facts = JSON.stringify([kind, steps, tree.risky])
+    tree = without(tree, recipe.skip)
+    const facts = JSON.stringify([kind, steps, tree.risky, ...(recipe.skip.length > 0 ? [recipe.skip] : [])])
     const key = `agreed:${tree.common}`
     const held = await host.store.get(key)
     const agreed = Array.isArray(held) ? held.filter(x => typeof x === 'string') : []

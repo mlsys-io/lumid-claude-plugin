@@ -5,7 +5,7 @@ import type { Tree } from './pack'
 import { sentWords, unpack } from './pack'
 import type { Step } from './recipe'
 import { REPO_DIR } from './recipe'
-import { SandboxError } from './sandbox'
+import { SandboxError, uploadSeconds } from './sandbox'
 import type { Sandboxes } from './sandbox'
 import { clean, SecretError } from './secrets'
 
@@ -33,6 +33,8 @@ export class Check {
   readonly runId = crypto.randomUUID()
   /** Sandboxes that would not die, with their own time limit in minutes. */
   private left = 0
+  /** Seconds that sending the commit may take, on top of the checks' own time. */
+  private uploading = 0
 
   constructor(readonly host: Host, readonly boxes: Sandboxes, readonly tree: Tree, readonly steps: readonly Step[]) {}
 
@@ -47,6 +49,7 @@ export class Check {
   get progress(): string { return `checking ${this.tree.head.slice(0, 8)}: ${this.results.length} of ${this.steps.length} done` }
 
   async run(pieces: readonly string[], onProgress: () => Promise<void>): Promise<void> {
+    this.uploading = uploadSeconds(pieces.length * this.steps.length)
     await Promise.all(this.steps.map(async (s, i) => {
       const r = await this.one(s, i, pieces)
       this.results.push(r)
@@ -62,11 +65,11 @@ export class Check {
     let result: Result
     try {
       id = await boxes.create({
-        template: s.template, isDocker: s.isDocker, size: s.size, seconds: s.minutes * 60 + 180, key: `${this.runId}-${index}`,
+        template: s.template, isDocker: s.isDocker, size: s.size, seconds: s.minutes * 60 + 180 + this.uploading, key: `${this.runId}-${index}`,
         metadata: { made_by: 'lumid-claude-plugin', lumid_run: `${this.runId}-${index}`, check: s.name },
       })
       this.live.add(id)
-      if (!this.isStopped) await unpack(boxes, id, pieces)
+      if (!this.isStopped) await unpack(boxes, id, pieces, () => this.isStopped)
       if (this.isStopped) result = await end('stopped')
       else {
         // Docker answers only root in the Docker template.
@@ -102,7 +105,7 @@ export class Check {
       const ids = id !== '' ? [id] : await this.boxes.labelled('lumid_run', `${this.runId}-${index}`)
       for (const one of ids) await this.boxes.kill(one)
       this.live.delete(id)
-    } catch { this.left = Math.max(this.left, (this.steps[index]?.minutes ?? 0) + 3) }
+    } catch { this.left = Math.max(this.left, (this.steps[index]?.minutes ?? 0) + 3 + Math.ceil(this.uploading / 60)) }
   }
 
   report(): string {

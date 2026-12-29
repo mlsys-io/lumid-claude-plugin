@@ -62,11 +62,12 @@ What runs is in `.lumid.json` at the top of the repository. When there is none, 
 
 - Each check gets its own sandbox, at most 6. A plain command is enough; `docker`, `template`, `size` (`c1m1` to `c8m16`: CPUs and GB of memory) and `minutes` are optional.
 - Without `docker` you get Python, Node, uv, git, make and gcc. With it you get Docker, Compose, git and Python, and the command runs as root.
-- The files are in `/home/user/repo`, without the `.git` folder. Files marked `export-ignore` are left out, as in every `git archive`. 20 MB packed is the most.
+- The files are in `/home/user/repo`, without the `.git` folder. Files marked `export-ignore` are left out, as in every `git archive`. 52 MB packed is the most.
+- `"skip": ["docs/images"]`, next to `check`, leaves out files or folders that the commands do not need. That is faster, and fits a larger repository. The names are plain paths from the top of the repository, not patterns. The command says how many files it left out.
 - You are shown the commands and what is sent, and asked, once for each repository and all its worktrees. You are asked again when a command changes, or
   when another file looks like it holds a secret. Such files are named. Nothing is taken out of your code, so look at that list.
 - Sandboxes are stopped when a check ends, fails, is stopped, or when you leave Claude Code. If your machine is cut off, Lumid stops them after the check's
-  time limit (15 minutes if you set none) plus 3.
+  time limit (15 minutes if you set none) plus 3, and a few more for a large repository.
 - The end of a failed check's output passes the secret filter before it is shown.
 
 **Who can open a preview.** Anybody who knows a sandbox's name can reach its ports, so the plugin puts a guard in front of your app. It lets in only browsers
