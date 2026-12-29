@@ -1,7 +1,7 @@
 """A small stand-in for lum.id and xp.io, for tests on this machine only.
 
-It serves contract 12.3 (terminals), section 7 (refs/resolve), POST /me/feedback, git over HTTP for one app, and a pretend
-model API. `/_test/*` routes play the part of the browser and of failures. Standard library only.
+It serves contract 12.3 (terminals), section 7 (refs/resolve), POST /me/feedback, git over HTTP for one app, a pretend
+model API, and the sandbox tools of /mcp/: there a "sandbox" is a folder, checks really run in it, and a preview is only acted. `/_test/*` routes play the part of the browser and of failures. Standard library only.
 
     python3 -I server.py <port> <folder> <token>
 """
@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import uuid
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -24,7 +24,8 @@ BASE = f"http://127.0.0.1:{PORT}"
 BARE = ROOT / "git" / "me" / "workspace.git"
 LOCK = threading.Lock()
 TERMINALS, REQUESTS, ANSWERS, WORK, FEEDBACK = {}, {}, {}, {}, []
-MODE = {"down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0}
+BOXES, JOBS = {}, {}
+MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0}
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = r"[a-z0-9][a-z0-9_-]{0,62}"
 STATES = {"idle", "busy", "waiting"}
@@ -114,8 +115,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.serve_git(u, body)
         with LOCK, open(ROOT / "received.log", "a") as f:
             f.write(f"{time.time():.2f} {self.command} {self.path} {body.decode(errors='replace')}\n")
+        if m := re.fullmatch(r"/_box/(\d+)-(\w+)/", u.path):  # a sandbox's port, as anybody on the internet sees it
+            return self.answer(403, b"This preview is private", "text/html") if m[1] == "47000" and BOXES[m[2]]["state"] == "running" else self.answer(502, {"message": "port is not open"})
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self.answer(401, {"error": "token"})
+        if u.path == "/mcp/":
+            q = json.loads(body)
+            try:
+                result = {"structuredContent": self.sandbox(q["params"]["name"], q["params"]["arguments"]), "isError": False}
+            except LookupError as e:
+                result = {"content": [{"type": "text", "text": str(e.args[0])}], "isError": True}
+            return self.answer(200, {"jsonrpc": "2.0", "id": q["id"], "result": result})
         return self.api(self.command, u, json.loads(body or b"{}"))
 
     do_GET = do_POST = do_DELETE = do_HEAD = handle_all
@@ -178,6 +188,55 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answer(200, {"ret_code": 0, "message": "ok", "data": {"id": "1"}})
         return self.answer(404, {"error": "not found"})
 
+    def sandbox(self, tool, a):
+        with LOCK:
+            if tool == "sandbox_create":
+                known = next((k for k, b in BOXES.items() if b["key"] == a["idempotency_key"]), None)
+                bid = known or f"box{len(BOXES):05}"
+                BOXES.setdefault(bid, {"key": a["idempotency_key"], "state": "running", "metadata": a["metadata"], "asked": a, "commands": [], "pieces": {}, "app": False})
+                (ROOT / "boxes" / bid).mkdir(parents=True, exist_ok=True)
+                return {"id": bid, "state": "running"}
+            if tool == "sandbox_list":
+                return {"sandboxes": [{"id": k, "metadata": b["metadata"]} for k, b in BOXES.items() if b["state"] == "running"]}
+            bid = a["sandbox_id"]
+            box = BOXES.get(bid)
+            if box is None or box["state"] != "running":
+                raise LookupError("not_found: no such sandbox")
+            folder = ROOT / "boxes" / bid
+            if tool == "sandbox_get":
+                return {"id": bid, "state": box["state"]}
+            if tool == "sandbox_kill":
+                box["state"] = "killed"
+                for j in JOBS.values():
+                    if j["box"] == bid and j["run"]:
+                        j["run"].kill()
+                return {"state": "killed"}
+            if tool == "sandbox_url":
+                return {"url": f"{BASE}/_box/{a['port']}-{bid}"}
+            if tool == "sandbox_write_file":
+                box["pieces"][a["path"]] = a["content"]
+                return {"bytes": len(a["content"])}
+            if tool == "sandbox_exec":
+                box["commands"].append({k: a.get(k) for k in ("command", "user", "env", "cwd")})
+                if a.get("background"):
+                    job = f"bg-{len(JOBS):08}"
+                    acted = "preview" in box["metadata"]
+                    box["app"] = box["app"] or a["user"] == "user"
+                    log = open(ROOT / f"{job}.log", "wb")
+                    JOBS[job] = {"box": bid, "run": None if acted else subprocess.Popen(["bash", "-c", "exec 2>&1\n" + a["command"]], cwd=folder, env={"PATH": os.environ["PATH"], **(a.get("env") or {})}, stdout=log)}
+                    return {"process_id": job, "state": "running"}
+                if "tar -xzf" in a["command"]:
+                    data = b"".join(b64decode(v) for k, v in sorted(box["pieces"].items()) if k.startswith("/tmp/lumid/"))
+                    subprocess.run(["tar", "-xzf", "-", "-C", folder], input=data, check=True)
+                    return {"exit_code": 0, "stdout": ""}
+                return {"exit_code": 0, "stdout": f"exposed {MODE['exposed']}" if box["app"] and MODE["exposed"] else "ready" if box["app"] else "waiting"}
+            if tool == "sandbox_process_list":
+                job = JOBS[a["process_id"]]
+                code = job["run"].poll() if job["run"] else None
+                tail = (ROOT / f"{a['process_id']}.log").read_text(errors="replace")[-a.get("tail_bytes", 0):] if a.get("tail_bytes") else ""
+                return {"processes": [{"process_id": a["process_id"], "state": "running" if code is None else "exited", **({} if code is None else {"exit_code": code}), "log_tail": tail}]}
+        raise LookupError(f"unknown_tool: {tool}")
+
     def control(self, what, body):
         q = json.loads(body or b"{}")
         with LOCK:
@@ -189,7 +248,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answer(200, {"request_id": rid})
             if what == "mode":
                 MODE.update(q)
-            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "feedback": FEEDBACK})
+            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "feedback": FEEDBACK,
+                                     "boxes": {k: {n: v for n, v in b.items() if n != "pieces"} for k, b in BOXES.items()}})
 
     def serve_git(self, u, body):
         if self.headers.get("Authorization") != "Basic " + b64encode(f"lumid:{TOKEN}".encode()).decode():

@@ -9,6 +9,8 @@ import type { Host } from './host'
 import type { Notes, Row } from './notes'
 import { parseNotes, parseReply, renderBody, SCHEMA, SECTIONS, SYSTEM, transcript } from './notes'
 import { isCloneUrl, isSafeBase, isSlug, parseRef, plain, quote, slugify } from './refs'
+import { Runs } from './runs'
+import { Sandboxes } from './sandbox'
 import { assertClean, clean, MASK, SecretError } from './secrets'
 import type { Outcome, Running } from './swap'
 import { Swapper } from './swap'
@@ -39,6 +41,7 @@ export class Runtime {
   binding: Binding | null = null
   api: Api | null = null
   swapper: Swapper
+  runs: Runs | null = null
 
   private failures = 0
   private isRejected = false
@@ -55,6 +58,8 @@ export class Runtime {
   private prs: PrInfo[] = []
   private prsAsOf = 0
   private prsDue = 0
+  /** Whether pull requests were looked for in this session, with or without an answer. */
+  private isPrsTried = false
   private pending: string | null = null
   private state: 'idle' | 'busy' | 'waiting' = 'idle'
   private spaces = new Map<string, Workspace>()
@@ -101,6 +106,15 @@ export class Runtime {
     const uname = await host.process.run(['uname', '-n'], { cwd: '/', timeoutMs: 3_000 }).catch(() => null)
     this.machine = plain(uname?.stdout, 100)
     this.swapper = new Swapper({ ...this.swapper.deps, machine: this.machine })
+    this.runs = new Runs({
+      host, home: this.home, boxes: new Sandboxes(host, this.settings.lumidUrl, this.settings.token),
+      owners: () => (this.binding === null ? [this.sessionId] : [this.binding.ref, this.sessionId]),
+      ask: (question, options) => this.ask(question, options),
+      changed: () => {
+        if ((this.runs?.previewAt ?? 0) > this.prsAsOf) this.prsDue = 0 // one time stands for both, so both are read again
+        return this.draw()
+      },
+    })
     this.lastSummary = await host.clock.now()
     await this.adopt()
     this.pollIn(0)
@@ -134,7 +148,9 @@ export class Runtime {
     this.prs = []
     this.prsAsOf = 0
     this.prsDue = 0
+    this.isPrsTried = false
     this.binding = ((await this.host.store.get(`bind:${id}`)) as Binding | undefined) ?? null
+    if (this.runs !== null) { this.runs.previewAt = 0; await this.runs.load().catch(() => {}) }
     await this.draw()
     if (this.binding !== null) void this.save(false)
   }
@@ -210,6 +226,7 @@ export class Runtime {
         work.push(this.save(isLong, ms).then(async () => { if (isLong && !this.isDirty) await this.host.store.delete(`pending:${pending.sessionId}`) }))
       }
     }
+    if (this.runs !== null) work.push(this.runs.end(Math.min(ms, 1_000)))
     if (isOnline) work.push(this.api.call('DELETE', `/me/terminals/${this.terminalId}`, undefined, Math.min(ms, 800)).catch(() => {}))
     if (work.length > 0) await Promise.race([Promise.allSettled(work), this.host.clock.sleep(ms).catch(() => {})])
   }
@@ -228,7 +245,7 @@ export class Runtime {
       if (root !== this.root) { this.root = root; this.addFolder(root) } // the person's own /cd
       this.state = await this.readState()
       const beat = this.heartbeat()
-      for (const v of [beat.name, beat.machine, beat.project_dir, ...(beat.work?.prs.map(p => p.url) ?? [])]) assertClean(v, { entropy: false })
+      for (const v of [beat.name, beat.machine, beat.project_dir, beat.work?.preview_url ?? '', ...(beat.work?.prs.map(p => p.url) ?? [])]) assertClean(v, { entropy: false })
       const answer = (await this.need().call('POST', '/me/terminals/heartbeat', beat)) as { next_poll_sec?: unknown; request?: unknown }
       asked = answer.next_poll_sec
       this.failures = 0
@@ -241,6 +258,11 @@ export class Runtime {
     }
     await this.draw().catch(() => {})
     this.pollIn(nextDelay(this.failures, asked))
+  }
+
+  /** A last word on this session before the terminal lets go of it, so that Studio does not keep a dead link. */
+  private async reportNow(): Promise<void> {
+    if (this.work() !== null) await this.need().call('POST', '/me/terminals/heartbeat', this.heartbeat()).catch(() => {})
   }
 
   private heartbeat(): Heartbeat {
@@ -259,11 +281,13 @@ export class Runtime {
   }
 
   private work(): Work | null {
-    if (this.binding === null || this.prsAsOf === 0) return null
+    const previewAt = this.runs?.previewAt ?? 0
+    // The report replaces the one before, so it waits until the pull requests were looked for too.
+    if (this.binding === null || (this.prsAsOf === 0 && (previewAt === 0 || !this.isPrsTried))) return null
     return {
       prs: this.prs.map(({ repo, number, state, checks, url }) => ({ repo, number, state, checks, url })),
-      preview_url: null,
-      as_of: new Date(this.prsAsOf).toISOString(),
+      preview_url: this.runs?.preview?.url ?? null,
+      as_of: new Date(Math.max(this.prsAsOf, previewAt)).toISOString(),
     }
   }
 
@@ -325,9 +349,11 @@ export class Runtime {
         const prs = await new GitHub(this.host).read(repos, this.seenPrs)
         if (id !== this.sessionId) return
         this.repos = repos
+        this.isPrsTried = true
         if (prs !== null) { this.prs = prs; this.prsAsOf = await this.host.clock.now() }
         this.prsDue = now + (prs === null ? 600_000 : prs.some(p => p.checks === 'running') ? 60_000 : 300_000)
       }
+      await this.runs?.look().catch(() => {})
       await this.draw()
       if (this.isDirty && this.binding !== null && now - this.lastSummary >= SAVE_EVERY && this.failures === 0) await this.save(true)
     } catch { /* the next round tries again */ } finally { this.isKeeping = false }
@@ -384,7 +410,7 @@ export class Runtime {
       workflow: base.workflow || workflow,
       claude_sessions: [{ id: snap.sessionId, machine: this.machine, project_dir: snap.root, last_used: snap.at }],
       repos: snap.repos.filter(r => r.remote !== '' && r.branch !== '').map(r => ({
-        remote: r.remote, branch: r.branch, head: r.head, preview_url: null,
+        remote: r.remote, branch: r.branch, head: r.head, preview_url: null, // its link holds a key, which does not belong in git
         prs: snap.prs.filter(p => p.repo === githubRepo(r.remote) && p.branch === r.branch).map(p => p.number),
       })),
       updated_at: snap.at,
@@ -449,6 +475,7 @@ export class Runtime {
       }
       if (this.saveProblem !== '') parts.push(this.saveProblem)
     }
+    parts.push(...(this.runs?.words ?? []))
     const view: View = { line: parts.length > 0 ? `Lumid: ${parts.join(' · ')}` : '', needsYou: this.binding !== null && this.state === 'waiting', pending: this.pending }
     const text = JSON.stringify(view)
     if (text === this.shown) return
@@ -485,13 +512,14 @@ export class Runtime {
 
   async command(name: string, args: string): Promise<string> {
     if (this.problem !== null) return this.problem
-    if (this.api === null) return 'Lumid is still starting. Try again in a moment.'
+    if (this.api === null || this.runs === null) return 'Lumid is still starting. Try again in a moment.'
     try {
       if (name === 'sessions') return await this.sessions(args.trim())
       if (name === 'new') return await this.create(args.trim())
       if (name === 'done') return await this.done()
       if (name === 'report') return await this.report(args.trim())
-      return `/lumid:${name} is not available yet. ${name === 'check' ? 'Run the tests here, or push and let CI run them.' : 'Start the app here to look at it.'}`
+      if (name === 'check') return await this.runs.checkCommand(args.trim())
+      return await this.runs.previewCommand(args.trim())
     } catch (error) { return this.explain(error) }
   }
 
@@ -619,11 +647,13 @@ export class Runtime {
       const ended = /^status:.*$/m.test(spec) ? spec.replace(/^status:.*$/m, 'status: concluded') : `${spec.replace(/\n*$/, '\n')}status: concluded\n`
       return ws.commit([main, notes], { [`experiments/${b.experiment}.yaml`]: ended, [`notes/${b.experiment}.md`]: text }, `done: ${b.experiment}\n`)
     })
+    const preview = await this.runs?.stopPreview()
+    if (this.runs?.preview === null) await this.reportNow()
     await this.host.store.delete(`bind:${this.sessionId}`)
     await this.host.store.delete(`pending:${this.sessionId}`)
     this.binding = null
     await this.draw()
-    return `Finished ${b.experiment}. Its notes are on main.`
+    return `Finished ${b.experiment}. Its notes are on main.${preview ? ` ${preview}` : ''}`
   }
 
   private async report(text: string): Promise<string> {

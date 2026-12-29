@@ -37,9 +37,49 @@ Claude Code keeps it in its secure storage, not in `settings.json`.
 | `/lumid:new <title> [--area <area>]` | Creates a session, after asking. With its own git worktree, or for this terminal |
 | `/lumid:done` | Merges the notes to `main` and marks the session as concluded, after asking. Your code stays as it is |
 | `/lumid:report <text>` | Shows you exactly what will be sent, then sends it to Lumid as a problem report |
-| `/lumid:check`, `/lumid:preview` | Not available yet |
+| `/lumid:check` | Sends the files of your last commit to Lumid sandboxes, runs your checks there side by side, and shows which passed. `result` shows the last result to Claude too, `stop` ends it |
+| `/lumid:preview` | Runs your last commit in a sandbox and gives you a private link to it. `stop` ends it |
 
 The line above the prompt shows the session, its branch, its pull requests with the state of their checks and the time that was read, and "needs you".
+
+## Checks and previews
+
+**Your code leaves your machine for these two commands.** They send every file of the last commit to a sandbox: a machine at Lumid that runs on your
+Lumid credit. Files that git ignores or does not track are never sent, and neither are changes you have not committed. The command says which commit it
+sent and how many changes it left out.
+
+What runs is in `.lumid.json` at the top of the repository. When there is none, `/lumid:check` proposes your repository's own test command and saves it there.
+
+```json
+{
+  "check": {
+    "tests": "npm ci && npm test",
+    "whole": { "run": "docker compose up --exit-code-from tests", "docker": true, "size": "c4m8", "minutes": 30 }
+  },
+  "preview": { "run": "npm ci && npm run dev -- --host 127.0.0.1", "port": 5173 }
+}
+```
+
+- Each check gets its own sandbox, at most 6. A plain command is enough; `docker`, `template`, `size` (`c1m1` to `c8m16`: CPUs and GB of memory) and `minutes` are optional.
+- Without `docker` you get Python, Node, uv, git, make and gcc. With it you get Docker, Compose, git and Python, and the command runs as root.
+- The files are in `/home/user/repo`, without the `.git` folder. Files marked `export-ignore` are left out, as in every `git archive`. 20 MB packed is the most.
+- You are shown the commands and what is sent, and asked, once for each repository and all its worktrees. You are asked again when a command changes, or
+  when another file looks like it holds a secret. Such files are named. Nothing is taken out of your code, so look at that list.
+- Sandboxes are stopped when a check ends, fails, is stopped, or when you leave Claude Code. If your machine is cut off, Lumid stops them after the check's
+  time limit (15 minutes if you set none) plus 3.
+- The end of a failed check's output passes the secret filter before it is shown.
+
+**Who can open a preview.** Anybody who knows a sandbox's name can reach its ports, so the plugin puts a guard in front of your app. It lets in only browsers
+that opened the link, which holds a key of 64 random characters. Treat the link like a password: whoever has it can open the preview. It is shown in
+your terminal and, for a Lumid session, to you in Studio, so that you can open it there with one click. It is not in your notes or in git. The key works for
+this one preview and is worthless once that has stopped. It stands after a `#`, which browsers do not send, so it is not in the logs of web servers.
+
+Your app must listen on 127.0.0.1. Many development servers listen for everybody instead, for example `next dev` (add `-H 127.0.0.1`). The guard looks
+every half second and, when your app opened a port to the outside, stops it at once; for up to that half second somebody who already knew the sandbox's name
+could have reached it.
+
+A preview stops after `minutes` (60 if you set none, at most 240), with `/lumid:preview stop`, or with `/lumid:done`. It goes on when you leave Claude Code. If no
+terminal is open when it ends, Studio shows the dead link until you open the session again. Previews cannot use Docker yet.
 
 ## When you press the button in Studio
 
@@ -52,7 +92,7 @@ the command you can run yourself. Opening one conversation in two terminals spli
 
 ## What is sent to Lumid
 
-Only while a token is set.
+Only while a token is set. **Your code is sent only by `/lumid:check` and `/lumid:preview`**, after you agreed for that repository.
 
 | What | When | Where it goes |
 |---|---|---|
@@ -61,6 +101,9 @@ Only while a token is set.
 | Pull request numbers, addresses, state and checks | With the line above, for sessions tied to Lumid | lum.id, kept 30 days |
 | The notes: goal, decisions, done, next, open questions; and the session id, machine, folder, repository addresses without logins, branches and commit ids | Before a compaction, before leaving a session, and at most every 10 minutes when something changed | A branch `cc/<session>` of your own app on xp.io |
 | The title you give a new session | `/lumid:new` | Your own app on xp.io |
+| **Your code: every file of the last commit**, and the commands from `.lumid.json` | `/lumid:check` and `/lumid:preview` | Sandboxes at Lumid. The files are gone when a sandbox stops. As for every sandbox, Lumid keeps a record of what ran, with its output, for 30 days unless you changed that; you and Lumid's admins can read it |
+| The commit's first 8 characters and the names of the checks, as labels on the sandbox | With the line above | Lumid's list of your sandboxes |
+| The preview's link, with its key | While a preview runs, for sessions tied to Lumid | lum.id, shown only to you, kept 30 days or until the preview stops |
 | Your report, as shown to you | `/lumid:report`, after you agree | lum.id |
 
 The five sections are written by one call to a small Claude model, through the same account as your session. It reads the most recent messages, about
@@ -69,8 +112,9 @@ The five sections are written by one call to a small Claude model, through the s
 ## What is never sent to Lumid
 
 - The conversation. It stays in `~/.claude/projects` on your machine.
-- Your code, diffs, file contents and the output of commands.
-- Your `gh` login, your Claude login, and environment variables.
+- Your code, diffs, file contents and the output of commands, except by `/lumid:check` and `/lumid:preview` as described above.
+- Files that git ignores or does not track, and changes that are not committed. Not by those two commands either.
+- Your `gh` login, your Claude login, and environment variables. Your Lumid token is not put into sandboxes.
 
 The notes are a summary, so they can mention what was said in the conversation, including names of files, people or customers. Read them in your app if
 that matters, and do not tie sensitive work to a Lumid session.
@@ -100,4 +144,5 @@ python3 -I tests/e2e.py
 ```
 
 The last one runs the real Claude Code in tmux with a throwaway home, config and token, against the small servers in `tests/fake`. It makes no real
-model call and touches nothing of yours.
+model call and touches nothing of yours. Its sandboxes are folders on your machine, and the guard of a preview is only acted there. Never start
+`hooks/preview_proxy.py` outside a sandbox: it stops every program of the app's user.
