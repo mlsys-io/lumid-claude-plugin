@@ -49,7 +49,8 @@ export class Preview {
         metadata: { made_by: 'lumid-claude-plugin', lumid_run: run, preview: tree.head.slice(0, 8) },
       })
       this.id = id
-      await unpack(boxes, id, pieces)
+      await unpack(boxes, id, pieces, isStopped)
+      if (isStopped()) throw new PreviewError('The preview was stopped.')
       const key = `${crypto.randomUUID()}${crypto.randomUUID()}`.replaceAll('-', '')
       await boxes.write(id, `${FOLDER}/proxy.py`, await host.fs.read(`${host.pluginRoot}/hooks/preview_proxy.py`), { user: 'root', mode: '0600' })
       await boxes.write(id, `${FOLDER}/key`, key, { user: 'root', mode: '0600' })

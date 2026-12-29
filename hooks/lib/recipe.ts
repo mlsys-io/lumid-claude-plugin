@@ -6,7 +6,7 @@ export const FILE = '.lumid.json'
 export const REPO_DIR = '/home/user/repo'
 
 export type Step = { name: string; run: string; isDocker: boolean; template: string; size: string; minutes: number }
-export type Recipe = { check: Step[]; preview: (Step & { port: number }) | null }
+export type Recipe = { check: Step[]; preview: (Step & { port: number }) | null; skip: string[] }
 
 export class RecipeError extends Error {}
 
@@ -33,26 +33,31 @@ function step(name: string, raw: unknown, minutes: number, most: number, extra: 
   }
 }
 
+/** A plain path inside the repository: shown as it is, and no pattern. */
+const isPath = (p: unknown): p is string => typeof p === 'string' && p.length <= 200 && p !== '' && plain(p, 300) === p && !/[*?[\]\\]/.test(p) && p.split('/').every(s => s !== '' && s !== '.' && s !== '..')
+
 export function parseRecipe(source: string): Recipe {
   let v: Record<string, unknown>
   try { v = JSON.parse(source) as Record<string, unknown> } catch { throw new RecipeError(`${FILE} is not valid JSON`) }
   if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new RecipeError(`${FILE} must hold an object`)
-  const odd = Object.keys(v).find(k => k !== 'check' && k !== 'preview')
-  if (odd !== undefined) throw new RecipeError(`${FILE} has "${plain(odd, 30)}", which is not "check" or "preview"`)
+  const odd = Object.keys(v).find(k => k !== 'check' && k !== 'preview' && k !== 'skip')
+  if (odd !== undefined) throw new RecipeError(`${FILE} has "${plain(odd, 30)}", which is not "check", "preview" or "skip"`)
+  const skip = v.skip ?? []
+  if (!Array.isArray(skip) || skip.length > 20 || !skip.every(isPath)) throw new RecipeError(`${FILE}: "skip" must be a list of at most 20 files or folders, written from the top of the repository, such as "docs/images"`)
   const checks = v.check ?? {}
   if (typeof checks !== 'object' || checks === null || Array.isArray(checks)) throw new RecipeError(`${FILE}: "check" must be an object with a name and a command for each check`)
   const rows = Object.entries(checks)
   if (rows.length > 6) throw new RecipeError(`${FILE} has more than 6 checks. Each one is a sandbox you pay for`)
   for (const [name] of rows) if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$/.test(name)) throw new RecipeError(`${FILE} has a check whose name is not plain letters and digits`)
   const check = rows.map(([name, raw]) => step(name, raw, 15, 60))
-  if (v.preview === undefined) return { check, preview: null }
+  if (v.preview === undefined) return { check, preview: null, skip }
   const preview = step('preview', v.preview, 60, 240, ['port'])
   const { port } = v.preview as { port?: unknown }
   if (typeof port !== 'number' || !Number.isInteger(port) || port < 1024 || port > 65_535 || port === PROXY_PORT || port === 49_983) {
     throw new RecipeError(`${FILE}: "preview" needs "port", the number from 1024 to 65535 that the app listens on`)
   }
   if (preview.isDocker) throw new RecipeError(`${FILE}: "preview" cannot use Docker yet: the plugin could not make sure that its ports stay private`)
-  return { check, preview: { ...preview, port } }
+  return { check, preview: { ...preview, port }, skip }
 }
 
 /** The first test command for a repository that has none written down, from files at its top. Null when we would be guessing. */

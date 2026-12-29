@@ -16,6 +16,8 @@ const WORDS: Record<string, string> = {
   missing_scope: 'your token may not use sandboxes',
   unauthenticated: 'Lumid did not accept the token',
 }
+/** Lumid said no before it did anything, so asking again cannot do a thing twice. */
+const BUSY = new Set(['rate_limited', 'too_many_requests'])
 const TRY_AGAIN = new Set(['', 'rate_limited', 'too_many_requests', 'sandboxes_unavailable', 'sandbox_unreachable'])
 
 export type Spec = { template: string; isDocker: boolean; size: string; seconds: number; metadata: Record<string, string>; key: string }
@@ -24,10 +26,37 @@ export type JobState = { isRunning: boolean; exitCode: number | null; tail: stri
 
 export const CHUNK = 512 * 1024 // the most one sandbox_write_file takes
 
+// Lumid takes 120 calls a minute from one person. Uploads leave room for the calls that start, watch and stop the checks.
+const BURST = 40
+const PER_MINUTE = 45
+/** Room for uploading this many pieces: waiting for a turn, or 3 s for each (measured: 1.8 s). */
+export const uploadSeconds = (pieces: number) => Math.max(3 * pieces, Math.ceil(Math.max(0, pieces - BURST) * 60 / PER_MINUTE))
+
+// Lumid serves 4 file and process calls at once for one person. One is left for another terminal.
+const AT_ONCE = 3
+const IN_SANDBOX = new Set(['sandbox_write_file', 'sandbox_exec', 'sandbox_process_list'])
+
 export class Sandboxes {
+  private going = 0
+  private readonly waiting: (() => void)[] = []
+  private free = BURST
+  private freeAt = 0
+
   constructor(readonly host: Host, private readonly base: string, private readonly token: string) {}
 
   private async once(tool: string, args: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
+    if (!IN_SANDBOX.has(tool)) return this.ask(tool, args, timeoutMs)
+    if (this.going < AT_ONCE) this.going++
+    else await new Promise<void>(go => { this.waiting.push(go) })
+    try { return await this.ask(tool, args, timeoutMs) } finally {
+      // The place goes straight to the next in line.
+      const next = this.waiting.shift()
+      if (next === undefined) this.going--
+      else next()
+    }
+  }
+
+  private async ask(tool: string, args: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
     let res
     try {
       res = await this.host.http.fetch(`${this.base}/mcp/`, {
@@ -57,11 +86,13 @@ export class Sandboxes {
     try { return JSON.parse(String(text)) as Record<string, unknown> } catch { return {} }
   }
 
-  /** Only for calls that may be made twice. */
-  private async call(tool: string, args: Record<string, unknown>, timeoutMs = 30_000, tries = 5): Promise<Record<string, unknown>> {
+  /** Only for calls that may be made twice, unless `again` holds only answers that mean nothing was done. */
+  private async call(tool: string, args: Record<string, unknown>, timeoutMs = 30_000, tries = 5, again: ReadonlySet<string> = TRY_AGAIN): Promise<Record<string, unknown>> {
     for (let i = 1; ; i++) {
       try { return await this.once(tool, args, timeoutMs) } catch (error) {
-        if (!(error instanceof SandboxError) || !TRY_AGAIN.has(error.code) || i >= tries) throw error
+        // The count of calls starts again every minute, so a busy answer is outwaited for longer than that.
+        const most = error instanceof SandboxError && BUSY.has(error.code) && tries > 1 ? Math.max(tries, 7) : tries
+        if (!(error instanceof SandboxError) || !again.has(error.code) || i >= most) throw error
         await this.host.clock.sleep(1_000 * 2 ** i)
       }
     }
@@ -103,6 +134,15 @@ export class Sandboxes {
     }, 60_000)
   }
 
+  /** One piece of a packed commit. All checks of this terminal share the pace. */
+  async upload(id: string, path: string, piece: string): Promise<void> {
+    const now = await this.host.clock.now()
+    this.free = Math.min(BURST, this.free + Math.max(0, now - this.freeAt) * PER_MINUTE / 60_000) - 1
+    this.freeAt = now
+    if (this.free < 0) await this.host.clock.sleep(Math.ceil(-this.free * 60_000 / PER_MINUTE))
+    await this.write(id, path, piece, { isBase64: true })
+  }
+
   /** A short command that may be run twice. Answers what it printed. */
   async run(id: string, command: string, user: 'user' | 'root' = 'user'): Promise<string> {
     const r = await this.call('sandbox_exec', { sandbox_id: id, command, user, timeout_s: 60 }, 90_000)
@@ -110,9 +150,9 @@ export class Sandboxes {
     return String(r.stdout ?? '')
   }
 
-  /** Starts a command and leaves it running. Asked once only: a second try could start it twice. */
+  /** Starts a command and leaves it running. Asked again only when Lumid was too busy to take it: any other second try could start it twice. */
   async start(id: string, command: string, o: { user: 'user' | 'root'; cwd?: string; env?: Record<string, string> }): Promise<Job> {
-    const r = await this.once('sandbox_exec', { sandbox_id: id, command, background: true, ...o }, 60_000)
+    const r = await this.call('sandbox_exec', { sandbox_id: id, command, background: true, ...o }, 60_000, 5, BUSY)
     if (typeof r.process_id !== 'string') throw new SandboxError('', 'the command did not start')
     return { id: r.process_id, user: o.user }
   }

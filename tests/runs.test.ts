@@ -3,15 +3,15 @@ import { describe, expect, test } from 'claude-code/testing'
 import { Check, tidyTail } from '../hooks/lib/check'
 import type { Host } from '../hooks/lib/host'
 import type { Tree } from '../hooks/lib/pack'
-import { Packer, sentWords } from '../hooks/lib/pack'
+import { Packer, sentWords, without } from '../hooks/lib/pack'
 import { Preview } from '../hooks/lib/preview'
 import type { Step } from '../hooks/lib/recipe'
 import { parseRecipe, propose, RecipeError } from '../hooks/lib/recipe'
-import { Sandboxes } from '../hooks/lib/sandbox'
+import { Sandboxes, uploadSeconds } from '../hooks/lib/sandbox'
 
 const TOKEN = 'not-a-real-token'
 const HEAD = 'a'.repeat(40)
-const tree: Tree = { dir: '/r', common: '/r/.git', head: HEAD, branch: 'fix/x', files: ['a', 'b'], changed: 0, untracked: 0, risky: [] }
+const tree: Tree = { dir: '/r', common: '/r/.git', head: HEAD, branch: 'fix/x', files: ['a', 'b'], changed: 0, untracked: 0, risky: [], skip: [], skipped: 0 }
 const step = (name: string, more: Partial<Step> = {}): Step => ({ name, run: `run ${name}`, isDocker: false, template: 'common', size: 'c2m4', minutes: 1, ...more })
 
 type Call = { tool: string; args: Record<string, unknown> }
@@ -24,6 +24,7 @@ function service(on: (c: Call, n: number) => Reply | undefined = () => undefined
   const keys = new Map<string, string>()
   const sent: string[] = []
   let now = 0
+  const busy = { now: 0, most: 0 }
   const usual = ({ tool, args }: Call): Reply => {
     const id = String(args.sandbox_id)
     if (tool === 'sandbox_create') {
@@ -52,6 +53,11 @@ function service(on: (c: Call, n: number) => Reply | undefined = () => undefined
         expect(init.headers?.authorization).toBe(`Bearer ${TOKEN}`)
         const { params } = JSON.parse(init.body ?? '') as { params: { name: string; arguments: Record<string, unknown> } }
         const call = { tool: params.name, args: params.arguments }
+        if (['sandbox_write_file', 'sandbox_exec', 'sandbox_process_list'].includes(call.tool)) {
+          busy.most = Math.max(busy.most, ++busy.now)
+          await new Promise(r => { setTimeout(r, 0) })
+          busy.now--
+        }
         calls.push(call)
         const usually = usual(call)
         const reply = on(call, calls.filter(c => c.tool === call.tool).length) ?? usually
@@ -64,7 +70,7 @@ function service(on: (c: Call, n: number) => Reply | undefined = () => undefined
     session: { redact: async (t: string) => t },
     fs: { read: async () => 'the guard' },
   } as unknown as Host
-  return { calls, live, sent, host, boxes: new Sandboxes(host, 'https://lum.id', TOKEN), count: (tool: string) => calls.filter(c => c.tool === tool).length }
+  return { calls, live, sent, busy, host, boxes: new Sandboxes(host, 'https://lum.id', TOKEN), count: (tool: string) => calls.filter(c => c.tool === tool).length }
 }
 const nothing = async () => {}
 
@@ -83,6 +89,12 @@ describe('the recipe', () => {
       '{"preview":{"run":"docker compose up","docker":true,"port":3000}}',
     ]) expect(() => parseRecipe(bad)).toThrow(RecipeError)
   })
+  test('folders to leave out are plain paths inside the repository', () => {
+    expect(parseRecipe('{"skip":["docs/img","a b.png"]}').skip).toEqual(['docs/img', 'a b.png'])
+    for (const bad of ['"docs"', '["../x"]', '["/etc"]', '["docs/"]', '["*.png"]', '[""]', '["./a"]', '[1]', '["a\\u202eb"]']) {
+      expect(() => parseRecipe(`{"skip":${bad}}`)).toThrow(RecipeError)
+    }
+  })
   test('proposes a command only when the repository names one', () => {
     const run = (files: string[], pkg: string | null = null, make: string | null = null) => {
       const p = propose(new Set(files), pkg, make)
@@ -99,6 +111,12 @@ describe('the recipe', () => {
 test('it says which state is sent and what is not', () => {
   expect(sentWords(tree)).toBe('2 files of commit aaaaaaaa on fix/x')
   expect(sentWords({ ...tree, changed: 1, untracked: 2 })).toBe('2 files of commit aaaaaaaa on fix/x; NOT sent: your changes to 1 file since that commit; nor 2 files or folders git does not track')
+})
+
+test('what is left out is said, and is not named as a risk', () => {
+  const t = without({ ...tree, files: ['docs/img/a.png', 'docs/img/.env', 'docs/imgs.ts', 'x.ts'], risky: ['docs/img/.env', 'x.ts'] }, ['docs/img'])
+  expect(t).toMatchObject({ files: ['docs/imgs.ts', 'x.ts'], risky: ['x.ts'], skipped: 2 })
+  expect(sentWords(t)).toBe('2 files of commit aaaaaaaa on fix/x; left out by .lumid.json: 2 files in docs/img')
 })
 
 test('files that look like secrets are named, templates of them are not', async () => {
@@ -128,7 +146,7 @@ describe('check', () => {
     expect(s.live.size).toBe(0)
     const starts = s.calls.filter(c => c.tool === 'sandbox_exec' && c.args.background === true)
     expect(starts.map(c => [c.args.command, c.args.user, c.args.env])).toEqual([['run unit', 'user', { CI: 'true' }], ['run whole', 'root', { CI: 'true' }]])
-    expect(s.calls.filter(c => c.tool === 'sandbox_create').map(c => [c.args.docker, c.args.timeout_s])).toEqual([[undefined, 240], [true, 240]])
+    expect(s.calls.filter(c => c.tool === 'sandbox_create').map(c => [c.args.docker, c.args.timeout_s])).toEqual([[undefined, 246], [true, 246]])
     for (const body of s.sent) expect(body).not.toContain(TOKEN)
   })
   test('a sandbox is killed when a step fails, when time runs out, and when it is stopped', async () => {
@@ -150,6 +168,47 @@ describe('check', () => {
       expect(`${name}: ${check.report()}`).toContain(want)
       expect([name, s.live.size]).toEqual([name, 0])
     }
+  })
+  test('large uploads stay below 120 calls a minute, and all pieces arrive', async () => {
+    const times: number[] = []
+    const s = service(() => { void s.host.clock.now().then(t => times.push(t)); return undefined })
+    const check = new Check(s.host, s.boxes, tree, ['a', 'b', 'c'].map(n => step(n)))
+    const pieces = Array.from({ length: 44 }, () => 'cGFjaw==')
+    await check.run(pieces, nothing)
+    expect(check.report()).toContain('all passed')
+    expect(s.count('sandbox_write_file')).toBe(132)
+    expect(s.busy.most).toBe(3)
+    for (const t of times) expect(times.filter(x => x >= t && x < t + 60_000).length).toBeLessThan(120)
+    expect(s.calls.find(c => c.tool === 'sandbox_create')?.args.timeout_s).toBe(240 + uploadSeconds(132))
+  })
+  test('stopping ends a long upload at once', async () => {
+    const s = service((c, n) => { if (c.tool === 'sandbox_write_file' && n === 10) check.stop(); return undefined })
+    const check = new Check(s.host, s.boxes, tree, [step('unit')])
+    await check.run(Array.from({ length: 100 }, () => 'cGFjaw=='), nothing)
+    expect(check.report()).toContain('STOPPED')
+    expect(s.count('sandbox_write_file')).toBeLessThan(15)
+    expect(s.live.size).toBe(0)
+  })
+  test('a start refused as busy is asked again; one without an answer is not', async () => {
+    for (const [reply, starts, want] of [['too_many_requests: at most 4 at once', 3, 'PASS'], [500, 1, 'NOT RUN']] as const) {
+      let n = 0
+      const s = service(c => (c.tool === 'sandbox_exec' && c.args.background === true && n++ < 2 ? reply : undefined))
+      const check = new Check(s.host, s.boxes, tree, [step('unit')])
+      await check.run(['cGFjaw=='], nothing)
+      expect(check.report()).toContain(want)
+      expect(n).toBe(starts)
+      expect(s.live.size).toBe(0)
+    }
+  })
+  test('a full minute of "busy" is outwaited', async () => {
+    const s = service(c => (c.tool === 'sandbox_write_file' ? busy() : undefined))
+    const from = await s.host.clock.now()
+    let left = 0
+    const busy = (): Reply | undefined => (left++ < 5 ? 429 : undefined)
+    const check = new Check(s.host, s.boxes, tree, [step('unit')])
+    await check.run(['cGFjaw=='], nothing)
+    expect(check.report()).toContain('all passed')
+    expect((await s.host.clock.now()) - from).toBeGreaterThan(60_000)
   })
   test('a sandbox whose creation was never answered is found by its label and killed', async () => {
     const s = service(c => (c.tool === 'sandbox_create' ? 504 : undefined))
