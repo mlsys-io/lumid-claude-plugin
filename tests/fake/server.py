@@ -66,7 +66,7 @@ def resolve(ref):
         out["path"] = f"experiments/{exp}.yaml"
         notes = git("show", f"cc/{exp}:notes/{exp}.md")
         if notes.returncode == 0 and len(notes.stdout.encode()) <= 65536 and re.match(rf"---\nexperiment: {exp}\n", notes.stdout):
-            row = re.search(r"- \{id: (\S+), machine: (\S+), project_dir: (\S+), last_used", notes.stdout)
+            row = re.search(r"- \{id: (\S+), machine: (\S+), project_dir: (.+?), last_used", notes.stdout)
             out.update(checkout={"kind": "branch", "value": f"cc/{exp}"}, path=f"notes/{exp}.md")
             if row:
                 out.update(session_id=row[1], machine=row[2], project_dir=row[3])
