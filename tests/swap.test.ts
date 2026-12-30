@@ -24,12 +24,14 @@ function setup(change: (w: World) => void = () => {}) {
     here: async () => ({ sessionId: HERE, root: '/proj', state: w.state }),
     running: async () => [],
     save: async () => { w.log.push('save') },
+    ask: async (_q, options) => { w.log.push('ask'); return options[0] ?? '' },
+    take: async () => { w.log.push('take'); return 'free' },
     load: async id => { w.log.push('load'); return { id } },
     opened: async () => { w.log.push('opened') },
     notice: async text => { w.log.push(`notice ${text}`) },
     sleep: async ms => { w.t += ms; w.onSleep(); if (w.t > 3_600_000) throw new Error('endless') },
     now: async () => w.t,
-    ...Object.fromEntries((['running', 'save', 'load', 'resolve'] as const).filter(k => w[k]).map(k => [k, w[k]])),
+    ...Object.fromEntries((['running', 'save', 'load', 'resolve', 'ask', 'take'] as const).filter(k => w[k]).map(k => [k, w[k]])),
   }
   return { w, swap: new Swapper(deps) }
 }
@@ -100,8 +102,35 @@ test('refusals name the exact command', async () => {
   expect(folder.reason).toBe(`It belongs to another folder. Run: cd '/home/me/my app' && claude --resume ${THERE}`)
   const row = (kind: string) => async () => [{ sessionId: THERE, kind, id: 'ab12', name: 'proj-07', pid: 7 }]
   expect((await outcome(w => { w.running = row('background') })).reason).toBe('It is running in the background. Run: claude attach ab12')
-  expect((await outcome(w => { w.running = row('interactive') })).reason).toContain('already open in another terminal')
   for (const r of [other, folder]) expect(r.log).not.toContain('load')
+})
+
+test('open in another terminal: asks, has it let go, then opens it here', async () => {
+  const held = (w: World) => { w.running = async () => (w.log.includes('take') ? [] : [{ sessionId: THERE, kind: 'interactive', id: '', name: 'proj-07', pid: 7 }]) }
+  const yes = await outcome(held)
+  expect(yes.status).toBe('done')
+  expect(yes.log.filter(l => !l.startsWith('notice'))).toEqual(['resolve', 'ask', 'take', 'save', 'resolve', 'load', 'opened'])
+
+  const no = await outcome(w => { held(w); w.ask = async () => 'Leave it there' })
+  expect(no).toMatchObject({ status: 'cancelled' })
+  expect(no.log).not.toContain('take')
+
+  let question = ''
+  const folder = await outcome(w => { held(w); w.answer.project_dir = '/other'; w.ask = async (q, options) => { question = q; return options[0] ?? '' } })
+  expect(question).toContain('belongs to another folder')
+  expect(folder.reason).toBe(`It is closed there. Run: cd /other && claude --resume ${THERE}`)
+  expect(folder.log).not.toContain('load')
+})
+
+test('open in another terminal that does not let go: nothing opens', async () => {
+  const row = async () => [{ sessionId: THERE, kind: 'interactive', id: '', name: 'proj-07', pid: 7 }]
+  for (const [taken, words] of [['silent', 'did not answer'], ['kept', 'kept it'], ['busy', 'stayed busy'], ['stopped', 'Cancelled'], ['free', 'still lists it']] as const) {
+    const r = await outcome(w => { w.running = row; w.take = async () => taken })
+    expect(r.status).toBe(taken === 'stopped' ? 'cancelled' : 'refused')
+    expect(r.reason).toContain(words)
+    if (taken === 'silent' || taken === 'kept' || taken === 'busy') expect(r.reason.startsWith('It is already open in another terminal')).toBe(true)
+    expect(r.log).not.toContain('load')
+  }
 })
 
 test('nothing opens when it cannot be sure', async () => {

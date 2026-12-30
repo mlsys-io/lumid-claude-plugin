@@ -1,11 +1,17 @@
 // Opening another session in this terminal. The only input is a reference; everything else is looked up with our own token
 // and checked. A command shown to the person is printed, never run.
+import type { Taken } from './move'
 import { isCloneUrl, isUuid, parseRef, plain, quote } from './refs'
 
 export type Outcome = { status: 'done' | 'refused' | 'cancelled'; reason: string }
 export type Running = { sessionId: string; kind: string; id: string; name: string; pid: number }
 
-export type Target = { ref: string; app: string; experiment: string; sessionId: string; projectDir: string; cloneUrl: string }
+export type Target = { ref: string; app: string; experiment: string; sessionId: string; projectDir: string; cloneUrl: string
+  /** The other terminal of this machine that has it open. */
+  holder: Running | null
+  /** The command that opens it, when it belongs to another folder than this one. */
+  command: string
+}
 
 export type SwapDeps = {
   resolve(ref: string): Promise<unknown>
@@ -17,6 +23,9 @@ export type SwapDeps = {
   running(): Promise<Running[]>
   /** Saves the notes of the session we are leaving; bounded, never throws. */
   save(): Promise<void>
+  ask(question: string, options: string[]): Promise<string>
+  /** Has the other terminal let go of the conversation. */
+  take(sessionId: string, isStopped: () => boolean): Promise<Taken>
   load(id: string): Promise<{ id?: string | undefined; skip?: string | undefined }>
   opened(target: Target): Promise<void>
   notice(text: string | null): Promise<void>
@@ -52,17 +61,19 @@ export async function plan(refText: unknown, d: SwapDeps): Promise<Outcome | Tar
 
   let running: Running[]
   try { running = await d.running() } catch { return refused('Could not check whether it is already open in another terminal, so nothing was opened.') }
-  const other = running.find(r => r.sessionId === id)
-  if (other) {
-    return other.kind === 'background'
-      ? refused(`It is running in the background. Run: claude attach ${quote(other.id || id)}`)
-      : refused(`It is already open in another terminal on this machine (${plain(other.name, 60) || 'no name'}, process ${other.pid}). Go to that window.`)
-  }
+  const holder = running.find(r => r.sessionId === id) ?? null
+  if (holder?.kind === 'background') return refused(`It is running in the background. Run: claude attach ${quote(holder.id || id)}`)
 
   const dir = typeof a.project_dir === 'string' && a.project_dir.startsWith('/') && plain(a.project_dir, 1000) === a.project_dir ? a.project_dir : ''
-  if (dir !== here.root) return refused(`It belongs to another folder. Run: ${dir === '' ? '' : `cd ${quote(dir)} && `}claude --resume ${id}`)
-  return { ref: ref.text, app, experiment: ref.kind === 'experiment' ? ref.id : '', sessionId: id, projectDir: dir, cloneUrl }
+  const command = dir === here.root ? '' : `${dir === '' ? '' : `cd ${quote(dir)} && `}claude --resume ${id}`
+  if (command !== '' && holder === null) return refused(`It belongs to another folder. Run: ${command}`)
+  return { holder, command, ref: ref.text, app, experiment: ref.kind === 'experiment' ? ref.id : '', sessionId: id, projectDir: dir, cloneUrl }
 }
+
+/** Studio knows by these first words that the session is still open elsewhere, and then offers no command that would split it. */
+const OPEN = 'It is already open in another terminal'
+const MOVE = 'Move it here'
+const CLOSE = 'Close it there'
 
 const LIFETIME = 10 * 60_000
 
@@ -105,6 +116,7 @@ export class Swapper {
     const first = await plan(refText, d)
     if ('status' in first) return first
     const name = first.experiment || first.ref
+    let held: Target | null = first.holder === null ? null : first
     const busy = refused('This terminal stayed busy for 10 minutes. Press the button again.')
     for (;;) {
       if (me.stop) return cancelled
@@ -115,12 +127,19 @@ export class Swapper {
         if ((await d.now()) > until) return busy
         await d.sleep(500)
       }
+      if (held !== null) {
+        const moved = await this.move(held, name, me)
+        if (moved !== null) return moved
+        held = null
+        continue
+      }
       await d.save()
       if (me.stop) return cancelled
       // The person may have started a turn, or opened the session elsewhere, while the notes were saved.
       if ((await d.here()).state !== 'idle') continue
       const target = await plan(refText, d)
       if ('status' in target) return target
+      if (target.holder !== null) { held = target; continue }
       if (me.stop) return cancelled
       me.isLoading = true
       try {
@@ -137,5 +156,32 @@ export class Swapper {
       await d.opened(target)
       return { status: 'done', reason: '' }
     }
+  }
+  /** The conversation is open in another terminal. Null when that one has let go of it and it can be opened here. */
+  private async move(target: Target, name: string, me: { stop: boolean }): Promise<Outcome | null> {
+    const d = this.deps
+    const other = target.holder
+    const where = `another terminal on this machine (${plain(other?.name, 60) || 'no name'}, process ${other?.pid})`
+    const yes = target.command === '' ? MOVE : CLOSE
+    const answer = await d.ask(target.command === ''
+      ? `${name} is open in ${where}. Move it here? That terminal finishes its turn, saves its notes and starts an empty conversation. Background commands it started go on there.`
+      : `${name} is open in ${where}, and belongs to another folder than this one. Close it there? You then get the command that opens it.`,
+    [yes, 'Leave it there'])
+    if (answer !== yes) return { status: 'cancelled', reason: 'Nothing was moved.' }
+    await d.notice(`Waiting for the other terminal to let go of ${name}`)
+    const taken = await d.take(target.sessionId, () => me.stop)
+    if (taken === 'stopped') return { status: 'cancelled', reason: 'Cancelled in the terminal.' }
+    if (taken === 'kept') return refused(`${OPEN}, which kept it.`)
+    if (taken === 'busy') return refused(`${OPEN}, which stayed busy for 10 minutes, so nothing was moved.`)
+    const until = (await d.now()) + 10_000
+    // Also after silence: it may have been closed by hand in the meantime.
+    for (;;) {
+      const isOpen = await d.running().then(l => l.some(r => r.sessionId === target.sessionId), () => true)
+      if (!isOpen) break
+      if (taken === 'silent') return refused(`It is already open in ${where}, which did not answer. Go to that window. To move it from there next time, update the Lumid plugin and restart Claude Code in it.`)
+      if ((await d.now()) > until) return refused('The other terminal let go of it, but Claude Code still lists it as open. Try again.')
+      await d.sleep(500)
+    }
+    return target.command === '' ? null : refused(`It is closed there. Run: ${target.command}`)
   }
 }

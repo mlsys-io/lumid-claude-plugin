@@ -38,6 +38,8 @@ export type Host = {
     transcriptPath(): Promise<string>
     messages(args: { last: number } | { id: string }): Promise<readonly { role: string; text: string; toolUses: readonly { tool: string; input: Record<string, unknown> }[] }[] | null>
     redact(text: string): Promise<string>
+    /** Leaves the conversation, which stays saved, for an empty one. */
+    clear(): Promise<{ id?: string | undefined; skip?: string | undefined }>
     load(id: string): Promise<{ id?: string | undefined; skip?: string | undefined }>
   }
   complete: $['model']['complete']
