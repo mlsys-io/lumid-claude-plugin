@@ -211,6 +211,8 @@ def run(proj, other):
     a.keys("Down"), time.sleep(0.3), a.keys("Enter")
     check("/lumid:new for this terminal", a.shows("Created fix-the-mcp-memory"))
     spec = sh("git", "-C", S / "git/me/workspace.git", "show", "main:experiments/fix-the-mcp-memory.yaml")
+    named = lambda term, name: bool(wait(lambda: any((r.get("name") or "").startswith(name) and r.get("sessionId") == term.terminal(5)["claude_session_id"] for r in json.loads(sh(CLAUDE, "agents", "--json", "--all"))), 20))
+    check("Claude Code shows the session's name as its own", named(a, "fix-the-mcp-memory"), a.screen()[-700:])
     check("experiment file is on main", "workflow: mcp" in spec and "status: active" in spec)
     check("notes with this session are on cc/", bool(wait(lambda: a_id in notes("fix-the-mcp-memory"), 15)))
     check("the line above the prompt shows session, branch and PR", a.shows(r"Lumid: fix-the-mcp-memory · fix/x · PR #265 checks running at \d\d:\d\d", 40), next((l for l in a.screen().split("\n") if "Lumid:" in l), ""))
@@ -228,6 +230,9 @@ def run(proj, other):
     text = notes("fix-the-mcp-memory")
     check("the notes of the session we left were saved first", "please keep" in text and "Test goal" in text)
     check("the terminal reports the new session", bool(wait(lambda: ctl("state")["terminals"][t["terminal_id"]]["ref"] == "experiment:workspace/bravo", 10)))
+
+    check("the session opened has its name", named(a, "bravo"))
+    a.say("/rename my own words"), time.sleep(2)
 
     a.say("SLOW please"), time.sleep(2)
     rid, _ = swap(a, "experiment:workspace/romeo")
@@ -257,6 +262,8 @@ def run(proj, other):
     check("a repeated request is answered again and not done again", bool(got) and got["status"] == "refused" and (S / "received.log").read_text().count("refs/resolve") == looked + 1)
 
     b = Term("b", proj, "--resume", b_id)
+    time.sleep(3)
+    check("a name the person gave stays", named(b, "my own words"))  # Claude Code adds two words when another terminal has that name
     check("a second terminal shows up, bound by its session", bool(wait(lambda: (b.terminal(5) or {}).get("ref") == "experiment:workspace/bravo", 20)))
     rid, _ = swap(a, "experiment:workspace/bravo")
     got = answer(rid, 15)
@@ -310,7 +317,12 @@ def run(proj, other):
 
     # Worktree
     a.say("/lumid:new Second thing --area ui"), a.choose("Create the Lumid session")
-    check("/lumid:new with a worktree", a.shows("claude --session-id", 20) and (S / "proj-wt-second-thing/.git").exists())
+    moved = a.shows("This terminal moves to", 20) and (S / "proj-wt-second-thing/.git").exists()
+    if a.shows("trust", 6): a.keys("Enter")
+    there = bool(wait(lambda: (a.terminal(5) or {}).get("project_dir") == str(S / "proj-wt-second-thing") and a.terminal(5)["ref"] == "experiment:workspace/second-thing", 30))
+    check("/lumid:new with a worktree: this terminal moves there", moved and there, a.screen()[-1500:] if not there else "")
+    a.say("/lumid:new Third thing --area ui"), a.choose("Create the Lumid session")
+    check("/lumid:new with a worktree, from a terminal that has a session: a command to paste", a.shows("claude --session-id", 20))
 
     later(proj)
     secrets()

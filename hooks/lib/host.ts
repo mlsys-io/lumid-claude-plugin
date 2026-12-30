@@ -41,6 +41,8 @@ export type Host = {
     load(id: string): Promise<{ id?: string | undefined; skip?: string | undefined }>
   }
   complete: $['model']['complete']
+  /** Runs a slash command once the session is idle, as if the person had typed it. */
+  slash(command: string, args: string): Promise<void>
   ask(question: string, options: readonly string[]): Promise<string>
   log(text: string, to?: 'debug'): void
 }
