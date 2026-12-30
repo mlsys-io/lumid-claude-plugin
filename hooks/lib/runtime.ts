@@ -14,11 +14,12 @@ import { Sandboxes } from './sandbox'
 import { assertClean, clean, MASK, SecretError } from './secrets'
 import type { Outcome, Running } from './swap'
 import { Swapper } from './swap'
+import { Login } from './login'
 
 const SAVE_EVERY = 10 * 60_000
 const HOUSEKEEPING = 15_000
 const TITLE_TAIL = 512 * 1024
-const NEW_TOKEN = 'Make a new one with the Claude Code button in Lumid Studio, then enter it under /plugin > lumid.'
+const SIGN_IN = 'Type /lumid:login to sign in.'
 
 export type Settings = { token: string; app: string; lumidUrl: string; xpUrl: string }
 
@@ -42,6 +43,7 @@ export class Runtime {
   name = ''
   binding: Binding | null = null
   api: Api | null = null
+  private login: Login
   swapper: Swapper
   runs: Runs | null = null
 
@@ -71,6 +73,7 @@ export class Runtime {
   private isKeeping = false
 
   constructor(readonly host: Host, readonly settings: Settings, private readonly show: (view: View) => Promise<void>) {
+    this.login = new Login(host, settings.lumidUrl, settings.xpUrl)
     this.swapper = new Swapper({
       resolve: ref => this.need().call('GET', `/me/refs/resolve?ref=${encodeURIComponent(ref)}`, undefined, 5_000),
       machine: '',
@@ -93,7 +96,7 @@ export class Runtime {
 
   /** Why Lumid is off, or null when it can work. */
   get problem(): string | null {
-    if (this.settings.token === '') return `No Lumid token is set. ${NEW_TOKEN}`
+    if (this.settings.token === '') return `This computer is not signed in to Lumid. ${SIGN_IN}`
     if (!isSafeBase(this.settings.lumidUrl) || !isSafeBase(this.settings.xpUrl)) return 'The Lumid address in the plugin settings must start with https://.'
     if (!isSlug(this.settings.app)) return 'The Workspace app in the plugin settings is not a valid app name.'
     return null
@@ -492,7 +495,7 @@ export class Runtime {
 
   private async draw(): Promise<void> {
     const parts: string[] = []
-    if (this.rejected !== '') parts.push(`${this.rejected}. ${NEW_TOKEN}`)
+    if (this.rejected !== '') parts.push(`${this.rejected}. ${SIGN_IN}`)
     if (this.binding !== null) {
       parts.push(this.binding.experiment)
       const repo = this.repos.find(r => this.root === r.dir || this.root.startsWith(`${r.dir}/`)) ?? this.repos.at(-1)
@@ -526,8 +529,8 @@ export class Runtime {
   private explain(error: unknown): string {
     if (error instanceof ApiError) {
       if (error.status === 0 || error.status >= 500) return 'Lumid did not answer. Nothing was changed. Your session goes on as usual.'
-      if (error.status === 401) return `The Lumid token is not valid any more. ${NEW_TOKEN}`
-      if (error.status === 403) return `You do not own the app "${this.settings.app}", or this token may not use the Lumid tools. ${NEW_TOKEN}`
+      if (error.status === 401) return `The Lumid token is not valid any more. ${SIGN_IN}`
+      if (error.status === 403) return `You do not own the app "${this.settings.app}", or this token may not use the Lumid tools. ${SIGN_IN}`
       if (error.status === 404) return `Lumid does not know the app "${this.settings.app}". Install Workspace first, or set the app name in the plugin settings.`
       return error.message
     }
@@ -541,6 +544,10 @@ export class Runtime {
   }
 
   async command(name: string, args: string): Promise<string> {
+    if (name === 'login') {
+      const uname = await this.host.process.run(['uname', '-n'], { cwd: '/', timeoutMs: 3_000 }).catch(() => null)
+      return this.login.begin(plain(uname?.stdout, 60), this.settings.token !== '' && this.rejected === '')
+    }
     if (this.problem !== null) return this.problem
     if (this.api === null || this.runs === null) return 'Lumid is still starting. Try again in a moment.'
     try {
