@@ -286,6 +286,12 @@ def run(proj, other):
 
     a.say("/lumid:sessions")
     check("/lumid:sessions lists them", a.shows(r"\d\. bravo .*open in"), a.screen()[-1500:] if not a.shows("open in", 1) else "")
+    a.say("/lumid:results bravo")
+    check("/lumid:results shows a session's notes and where to read more", a.shows("BRAVO question") and a.shows(r"studio/library/experiments\?app=workspace&id=bravo"), a.screen()[-1500:])
+    a.say("/lumid:results quant/alpha")
+    check("/lumid:results shows an experiment of another app", a.shows("Not run yet: third") and a.shows("Verdict: tuned leads"), a.screen()[-1500:])
+    a.say("/lumid:results nothing-here")
+    check("/lumid:results says so when there is no such session", a.shows('There is no session "nothing-here"'), a.screen()[-1500:])
     a.say("/lumid:sessions fix-the-mcp-memory")
     check("/lumid:sessions switches", a.shows("please keep", 20))
     time.sleep(1)

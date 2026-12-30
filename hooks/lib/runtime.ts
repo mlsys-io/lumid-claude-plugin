@@ -11,6 +11,7 @@ import { parseNotes, parseReply, renderBody, SCHEMA, SECTIONS, SYSTEM, transcrip
 import { isCloneUrl, isSafeBase, isSlug, lastTitle, parseRef, plain, quote, slugify } from './refs'
 import { Cloud, stateWords } from './cloud'
 import type { Session } from './cloud'
+import { measured, noted, shipped } from './results'
 import { Runs } from './runs'
 import { Sandboxes } from './sandbox'
 import { assertClean, clean, MASK, SecretError } from './secrets'
@@ -653,6 +654,7 @@ export class Runtime {
     await this.updates.offer()
     try {
       if (name === 'sessions') return await this.sessions(args.trim())
+      if (name === 'results') return await this.results(args.trim())
       if (name === 'new') return await this.create(args.trim())
       if (name === 'done') return await this.done()
       if (name === 'report') return await this.report(args.trim())
@@ -698,8 +700,54 @@ export class Runtime {
           : last ? `${plain(last.machine, 60)}:${plain(last.project_dir, 120)}` : 'not started'
         return `${i + 1}. ${n.experiment}  ${plain(n.updated_at, 16).replace('T', ' ')}  ${where}`
       }),
-      'Switch with /lumid:sessions <number or name>. Let this one go on in the cloud with /lumid:sessions send.',
+      'Switch with /lumid:sessions <number or name>. See what one achieved with /lumid:results <number or name>. Let this one go on in the cloud with /lumid:sessions send.',
     ].join('\n')
+  }
+
+  /** Reads only. A session: its notes, pull requests and numbers. `app/experiment`: the numbers of an experiment in any of your apps. */
+  private async results(pick: string): Promise<string> {
+    const [, other = '', name = ''] = /^(?:experiment:)?([^/\s]+)\/([^/\s]+)$/.exec(pick) ?? []
+    const own = this.settings.app
+    const id = name !== '' ? name : /^\d+$/.test(pick) ? this.listed[Number(pick) - 1] : pick === '' ? this.binding?.experiment : pick
+    if (id === undefined) return pick === '' ? 'This terminal is not working on a Lumid session. Name one: /lumid:results <name>. /lumid:sessions lists them.' : 'There is no session with that number. Run /lumid:sessions to see the list.'
+    const ref = parseRef(`experiment:${other || own}/${id}`)
+    if (ref === null) return 'That is not a session name.'
+    const isSession = ref.app === own
+    const missing = isSession ? `There is no session "${ref.id}". /lumid:sessions lists them.` : `There is no experiment "${ref.id}" in an app "${ref.app}" of yours.`
+    const none = (error: unknown) => { if (error instanceof ApiError && error.status === 404) return null; throw error }
+    const [answer, work, notes] = await Promise.all([
+      this.need().call('GET', `/me/apps/${ref.app}/experiments/${ref.id}`, undefined, 10_000).catch(none),
+      isSession ? this.need().call('GET', `/me/apps/${ref.app}/work`, undefined, 5_000).catch(() => null) : null,
+      isSession ? this.savedNotes(ref.id) : null,
+    ])
+    if (answer === null && notes === null) return missing
+    const e = ((answer as { data?: unknown } | null)?.data ?? {}) as Record<string, unknown>
+    const title = plain(e.title, 200) || ref.id
+    const question = plain(e.hypothesis, 400) || plain(e.description, 400)
+    const numbers = measured(e)
+    const body = [
+      ...(isSession || question === '' || question === title ? [] : [question]),
+      ...(notes === null ? [] : noted(notes)),
+      ...shipped(work, ref.id),
+      ...(numbers !== '' ? [numbers] : isSession ? [] : ['No results yet.']),
+    ]
+    return [
+      `${title}${title === ref.id ? '' : ` (${ref.id})`}${plain(e.status, 40) === '' ? '' : `, ${plain(e.status, 40)}`}`,
+      ...(body.length > 0 ? body : ['Nothing is saved yet. Notes are written while you work.']),
+      `In Studio: ${this.settings.lumidUrl}/studio/library/experiments?app=${ref.app}&id=${ref.id}`,
+    ].join('\n')
+  }
+
+  /** From the session's own branch, or from main when it is finished. */
+  private async savedNotes(id: string): Promise<Notes | null> {
+    const ws = this.space(await this.appBinding())
+    const heads = await ws.fetch()
+    for (const branch of [`cc/${id}`, 'main']) {
+      const sha = heads.get(branch)
+      const source = sha === undefined ? null : await ws.read(sha, `notes/${id}.md`).catch(() => null)
+      if (source !== null) try { return parseNotes(source) } catch { return null }
+    }
+    return null
   }
 
   private async create(args: string): Promise<string> {
