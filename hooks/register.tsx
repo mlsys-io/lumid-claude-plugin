@@ -57,6 +57,7 @@ export const register: Register = (on, options) => {
           return 'deny' in rows ? null : rows
         },
         redact: text => $.session.redact(text),
+        clear: () => $.session.load({ messages: [] }),
         load: id => $.session.load({ id }),
       },
       complete: request => $.model.complete(request),
@@ -134,7 +135,7 @@ export const register: Register = (on, options) => {
       return (
         <Box gap="sm">
           <Text>Lumid: {v.pending}</Text>
-          <Button key="cancel" label="Cancel" hotkey="0" onPress={() => { lumid?.swapper.cancel() }} />
+          <Button key="cancel" label="Cancel" hotkey="0" onPress={() => { lumid?.cancel() }} />
         </Box>
       )
     }

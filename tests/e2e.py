@@ -1,6 +1,6 @@
 """End to end: the real Claude Code in tmux, with a throwaway home, config, token and fake servers. Nothing real is touched.
 
-    python3 -I tests/e2e.py [--later | --login] [--keep]
+    python3 -I tests/e2e.py [--later | --login | --move | --move-busy] [--keep]
 """
 
 import json
@@ -18,7 +18,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 S = Path(tempfile.mkdtemp(prefix="lumid-e2e-"))
-PORT = 18941 if "--login" in sys.argv else 18931
+PORT = 18941 if "--login" in sys.argv else 18951 if "--move" in sys.argv else 18961 if "--move-busy" in sys.argv else 18931
 BASE = f"http://127.0.0.1:{PORT}"
 TOKEN = "lm_" + "pat_live_" + "FakeForTests0123456789"
 PLANTED = ["gh" + "p_" + "FaKe1234567890abcdefGHIJKLmnop", "hunter2-" + "planted", "bk_" + "live_" + "Fake99887766"]
@@ -200,6 +200,9 @@ def run(proj, other):
     if "--later" in sys.argv:
         saved("laptop", str(uuid.uuid4()), "laptop", proj)
         return later(proj)
+    if "--move" in sys.argv or "--move-busy" in sys.argv:
+        saved("bravo", b_id, machine, proj)
+        return move(proj, b_id) if "--move" in sys.argv else move_busy(proj, other, b_id)
     for exp, sid, m, folder in (("bravo", b_id, machine, proj), ("romeo", r_id, machine, proj), ("oscar", o_id, machine, other), ("laptop", str(uuid.uuid4()), "laptop", proj)):
         saved(exp, sid, m, folder)
 
@@ -269,8 +272,9 @@ def run(proj, other):
     check("a name the person gave stays", named(b, "my own words"))  # Claude Code adds two words when another terminal has that name
     check("a second terminal shows up, bound by its session", bool(wait(lambda: (b.terminal(5) or {}).get("ref") == "experiment:workspace/bravo", 20)))
     rid, _ = swap(a, "experiment:workspace/bravo")
+    asked = a.choose("Move it here", down=1)
     got = answer(rid, 15)
-    check("refused: already open in another terminal", bool(got) and got["status"] == "refused" and "another terminal" in got["reason"], got and got["reason"])
+    check("open in another terminal: it asks, and Leave it there changes nothing", asked and bool(got) and got["status"] == "cancelled" and (b.terminal() or {}).get("claude_session_id") == b_id, json.dumps(got))
 
     a.say("/lumid:sessions")
     check("/lumid:sessions lists them", a.shows(r"\d\. bravo .*open in"), a.screen()[-1500:] if not a.shows("open in", 1) else "")
@@ -329,6 +333,93 @@ def run(proj, other):
 
     later(proj)
     secrets()
+
+
+def holding(sid):
+    return [r["pid"] for r in json.loads(sh(CLAUDE, "agents", "--json", "--all")) if r.get("sessionId") == sid]
+
+
+def move(proj, b_id):
+    """One conversation, two terminals: it is only ever in one of them."""
+    holders = lambda: holding(b_id)
+    a, b = Term("a", proj), Term("b", proj)
+    a.terminal(), b.terminal(), b.say("/lumid:sessions bravo")
+    check("the conversation is open in one terminal", b.shows("BRAVO answer") and len(holders()) == 1)
+
+    b.say("kilo was said in b"), b.shows("FAKE REPLY"), time.sleep(1.5)
+    b.keys("!"), time.sleep(0.5), b.say("sleep 4321"), b.shows("run in background"), time.sleep(1), b.keys("C-b"), time.sleep(0.5), b.keys("C-b"), time.sleep(3)
+    work = lambda: subprocess.run(["pgrep", "-fx", "sleep 4321"], capture_output=True, text=True).stdout.split()
+    before = work()
+    b.keys("-l", "half a thought")
+    a.say("/lumid:sessions bravo")
+    begun = time.time()
+    check("it asks first", a.shows("Move it here"), a.screen()[-1500:])
+    time.sleep(1)
+    check("nothing moves before the answer", "BRAVO answer" in b.screen())
+    a.choose("Move it here")
+    moved = a.shows("kilo was said in b", 30)
+    check("Move it here opens it, with what was said last", moved and len(holders()) == 1, f"{time.time() - begun:.1f}s" if moved else a.screen()[-1500:])
+    check("the other terminal says where it went, and is empty", b.shows("bravo moved to another terminal", 10) and "BRAVO" not in b.screen(), b.screen()[-1500:])
+    check("a background command goes on where it was started", bool(before) and work() == before)
+    subprocess.run(["pkill", "-fx", "sleep 4321"])
+    label = lambda term: next((l for l in term.screen().split("\n") if re.search("─ .* ─$", l)), "")
+    check("the session's name moved with it", a.shows("─ bravo ─", 10) and bool(wait(lambda: "bravo" not in label(b), 10)), label(b)[-40:])
+    check("what was half typed there is still there", "half a thought" in b.screen())
+    check("the other terminal is not tied to the session any more", (b.terminal() or {}).get("ref") == "" and (a.terminal() or {}).get("ref") == "experiment:workspace/bravo")
+    check("its notes were saved", "kilo was said" in notes("bravo"))
+    no_hook_failed()
+
+
+def no_hook_failed():
+    logs = "".join(p.read_text(errors="replace") for p in S.glob("debug-*.log"))
+    skipped = [l[:300] for l in logs.split("\n") if "lumid" in l and re.search(r"hook skipped|failed|refused|not loaded", l)]
+    check("no hook of ours failed", not skipped, "; ".join(skipped[:4]))
+
+
+def move_busy(proj, other, b_id):
+    """Moving while a turn runs, from another folder, and from a terminal that cannot answer."""
+    holders = lambda: holding(b_id)
+    a, b = Term("a", proj), Term("b", proj)
+    a.terminal(), b.terminal(), a.say("/lumid:sessions bravo"), a.shows("BRAVO answer")
+
+    a.say("SLOW please"), time.sleep(2)
+    b.say("/lumid:sessions bravo"), b.choose("Move it here")
+    check("mid-turn: the terminal that has it shows it, with Cancel", a.shows("Moving this conversation to another terminal when this turn ends.*Cancel", 10), a.screen()[-900:])
+    check("and the one that asked says what it waits for", b.shows("Waiting for the other terminal.*Cancel", 5), b.screen()[-900:])
+    a.keys("0")
+    check("Cancel there keeps it", b.shows("already open in another terminal, which kept it", 10) and "SLOW please" in a.screen())
+    b.say("/lumid:sessions bravo"), b.choose("Move it here"), b.shows("Waiting for the other terminal", 5), b.keys("0")
+    check("Cancel here leaves it there", b.shows("Cancelled in the terminal", 10))
+    wait(lambda: (a.terminal(5) or {}).get("state") == "idle", 40), time.sleep(5)
+    check("and it does not move later either", (a.terminal() or {}).get("claude_session_id") == b_id)
+
+    a.say("SLOW again"), time.sleep(2)
+    rid, _ = swap(b, "experiment:workspace/bravo")
+    me = b.terminal()["terminal_id"]
+    reports = lambda state: bool(wait(lambda: ctl("state")["terminals"][me]["state"] == state, 12))
+    b.shows("Move it here")
+    check("asked from Studio: it is told that the terminal waits for the person", reports("waiting"))
+    b.choose("Move it here")
+    # The other one is busy until its turn ends, and this one must not look idle for that time.
+    check("and then that it is under way", reports("busy") or bool(answer(rid, 1)))
+    check("mid-turn: it waits for the end, then moves", b.shows("SLOW again", 40) and a.shows("bravo moved to another terminal", 10) and len(holders()) == 1, b.screen()[-900:])
+
+    c = Term("c", other)
+    c.terminal(), c.say("/lumid:sessions bravo")
+    check("from another folder: it offers to close it there", c.choose("Close it there"), c.screen()[-900:])
+    check("and then gives the command", c.shows(r"closed there\. Run:.*claude --resume", 20), c.screen()[:2500])
+    check("and it is closed there", b.shows("bravo moved to another terminal", 10) and not holders(), b.screen()[:2500])
+
+    # A terminal that cannot answer, as with an older plugin.
+    names = json.loads((S / "cfg/settings.json").read_text())["enabledPlugins"]
+    d = Term("d", proj, "--resume", b_id, "--settings", json.dumps({"enabledPlugins": {k: False for k in names}}))
+    d.shows("BRAVO answer|SLOW again"), time.sleep(2)
+    a.say("/lumid:sessions bravo"), a.choose("Move it here")
+    check("a terminal without this plugin: it says so, and nothing changes", a.shows("did not answer", 25) and len(holders()) == 1 and d.alive(), a.screen()[-900:])
+    d.say("/exit"), wait(lambda: not d.alive(), 10)
+    a.say("/lumid:sessions bravo")
+    check("closed by hand: it opens without a question", a.shows("SLOW again", 20))
+    no_hook_failed()
 
 
 def login(proj):

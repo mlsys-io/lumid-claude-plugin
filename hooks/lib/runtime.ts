@@ -12,12 +12,14 @@ import { isCloneUrl, isSafeBase, isSlug, lastTitle, parseRef, plain, quote, slug
 import { Runs } from './runs'
 import { Sandboxes } from './sandbox'
 import { assertClean, clean, MASK, SecretError } from './secrets'
+import { Giver, take } from './move'
 import type { Outcome, Running } from './swap'
 import { Swapper } from './swap'
 import { Login } from './login'
 
 const SAVE_EVERY = 10 * 60_000
 const HOUSEKEEPING = 15_000
+const LOOK = 2_000
 const TITLE_TAIL = 512 * 1024
 const SIGN_IN = 'Type /lumid:login to sign in.'
 
@@ -45,6 +47,7 @@ export class Runtime {
   api: Api | null = null
   private login: Login
   swapper: Swapper
+  private giver: Giver
   runs: Runs | null = null
 
   private failures = 0
@@ -81,15 +84,43 @@ export class Runtime {
       here: async () => ({ sessionId: await host.session.id(), root: await host.session.root(), state: await this.readState() }),
       running: () => this.running(),
       save: () => this.saveBounded(8_000),
+      ask: (question, options) => this.ask(question, options),
+      take: (id, isStopped) => take(host.store, host.clock, id, this.root, isStopped),
       load: id => host.session.load(id),
       opened: async t => {
         if (t.experiment !== '') await this.bind(t.sessionId, { ref: `experiment:${t.app}/${t.experiment}`, app: t.app, experiment: t.experiment, workflow: '', cloneUrl: t.cloneUrl })
+        if (this.binding === null) this.sessionId = '' // the heartbeat was here first, before it was tied
         await this.adopt()
       },
       notice: async text => { this.pending = text; await this.draw() },
       sleep: ms => host.clock.sleep(ms),
       now: () => host.clock.now(),
     })
+    // Read before the conversation is left: the heartbeat may notice the empty one first, and then nothing here knows the old one.
+    let left = { name: '', isOurs: false }
+    this.giver = new Giver({
+      store: host.store, clock: host.clock,
+      here: async () => ({ sessionId: await host.session.id(), state: await this.readState() }),
+      save: () => this.saveBounded(8_000),
+      clear: () => {
+        const name = this.binding?.experiment ?? ''
+        left = { name, isOurs: name !== '' && this.name === name }
+        return host.session.clear()
+      },
+      notice: async text => { this.pending = text; await this.draw() },
+      gone: async from => {
+        const { name, isOurs } = left
+        await this.adopt()
+        if (isOurs) await this.unname().catch(() => {})
+        host.log(`${name || 'The conversation'} moved to another terminal${from === '' ? '' : ` in ${from}`}. This one starts empty.${name === '' ? '' : ` Bring it back with /lumid:sessions ${name}`}`)
+      },
+    })
+  }
+
+  /** The Cancel above the prompt: for a conversation that is to open here, and for one that is to leave. */
+  cancel(): void {
+    this.swapper.cancel()
+    this.giver.cancel()
   }
 
   // ---- start
@@ -124,6 +155,7 @@ export class Runtime {
     this.lastSummary = await host.clock.now()
     await this.adopt()
     this.pollIn(0)
+    host.clock.every(LOOK, () => void this.giver.look(this.sessionId))
     host.clock.every(HOUSEKEEPING, () => void this.housekeeping())
     void this.housekeeping()
     host.clock.after(20_000, () => void this.catchUp())
@@ -176,6 +208,14 @@ export class Runtime {
     if (given !== '' && given !== last) return
     await this.host.slash('rename', binding.experiment)
     if (sessionId === this.sessionId) this.name = binding.experiment
+  }
+
+  /** An empty conversation keeps the name of the one before it. That would show one Lumid session in two terminals, so it takes the folder's name. */
+  private async unname(): Promise<void> {
+    const name = plain(this.root.split('/').at(-1), 60) || 'terminal'
+    await this.host.store.set(`named:${this.sessionId}`, name) // ours, so a session that opens here later may replace it
+    await this.host.slash('rename', name)
+    this.name = name
   }
 
   /** The name set with /rename, from the end of the conversation's own file, where Claude Code repeats it; '' when there is none. */
@@ -307,7 +347,7 @@ export class Runtime {
       project_dir: this.binding !== null && this.root.length <= 1024 ? this.root : '',
       claude_session_id: this.sessionId,
       ref: this.binding?.ref ?? '',
-      state: this.state,
+      state: this.swapper.moving ?? this.state,
       plugin_version: this.version,
       work: this.work(),
     }
