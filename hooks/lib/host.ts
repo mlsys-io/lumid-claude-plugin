@@ -14,6 +14,7 @@ export type Host = {
     /** Part of a file, as base64. */
     readBytes(path: string, offset: number, length: number): Promise<string>
     write(path: string, text: string): Promise<void>
+    writeBytes(path: string, base64: string): Promise<void>
     remove(path: string): Promise<void>
     stat(path: string): Promise<{ size: number }>
   }
@@ -36,6 +37,8 @@ export type Host = {
     root(): Promise<string>
     state(): Promise<'idle' | 'busy' | 'waiting'>
     transcriptPath(): Promise<string>
+    /** Whether it runs on another machine, and an organization's data rules; `isKnown` is false when Claude Code cannot tell them. `mode` is the permission mode now. */
+    facts(): Promise<{ isRemote: boolean; rules: readonly string[]; isKnown: boolean; mode: string }>
     messages(args: { last: number } | { id: string }): Promise<readonly { role: string; text: string; toolUses: readonly { tool: string; input: Record<string, unknown> }[] }[] | null>
     redact(text: string): Promise<string>
     /** Leaves the conversation, which stays saved, for an empty one. */

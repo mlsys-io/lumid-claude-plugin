@@ -5,21 +5,21 @@
       "docker": true,
       "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 tests/e2e.py"
     },
-    "e2e-later": {
+    "e2e-later-login": {
       "docker": true,
-      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 tests/e2e.py --later"
-    },
-    "e2e-login": {
-      "docker": true,
-      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 tests/e2e.py --login"
+      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && { python3 tests/e2e.py --later & a=$!; python3 tests/e2e.py --login & b=$!; wait $a; r=$?; wait $b && exit $r; }"
     },
     "e2e-move": {
       "docker": true,
-      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 tests/e2e.py --move"
+      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && { python3 tests/e2e.py --move & a=$!; python3 tests/e2e.py --move-busy & b=$!; wait $a; r=$?; wait $b && exit $r; }"
     },
-    "e2e-move-busy": {
+    "e2e-cloud": {
       "docker": true,
-      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 tests/e2e.py --move-busy"
+      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && { python3 tests/e2e.py --cloud & a=$!; python3 tests/e2e.py --cloud-again & b=$!; wait $a; r=$?; wait $b && exit $r; }"
+    },
+    "e2e-cloud-trouble": {
+      "docker": true,
+      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 tests/e2e.py --cloud-trouble"
     }
   }
 }

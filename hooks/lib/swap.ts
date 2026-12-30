@@ -9,6 +9,7 @@ export type Running = { sessionId: string; kind: string; id: string; name: strin
 export type Target = { ref: string; app: string; experiment: string; sessionId: string; projectDir: string; cloneUrl: string
   /** The other terminal of this machine that has it open. */
   holder: Running | null
+  isAway: boolean
   /** The command that opens it, when it belongs to another folder than this one. */
   command: string
 }
@@ -26,6 +27,10 @@ export type SwapDeps = {
   ask(question: string, options: string[]): Promise<string>
   /** Has the other terminal let go of the conversation. */
   take(sessionId: string, isStopped: () => boolean): Promise<Taken>
+  /** Is the conversation in the cloud? */
+  away(sessionId: string): Promise<'no' | 'ours' | 'theirs'>
+  /** Brings it back from there, after asking. Answers the conversation to open: the same one, unless it went on here too. */
+  bring(sessionId: string, isStopped: () => boolean, moving: (state: 'waiting' | 'busy') => void): Promise<Outcome | { sessionId: string }>
   load(id: string): Promise<{ id?: string | undefined; skip?: string | undefined }>
   opened(target: Target): Promise<void>
   notice(text: string | null): Promise<void>
@@ -54,10 +59,13 @@ export async function plan(refText: unknown, d: SwapDeps): Promise<Outcome | Tar
   if (!isUuid(a.session_id)) return refused(`It has no saved Claude Code session yet. ${elsewhere}`)
   const id = a.session_id
   const here = await d.here()
-  if (id === here.sessionId) return { status: 'done', reason: 'It is already open here.' }
+  const isAway = (await d.away(id)) !== 'no'
+  if (id === here.sessionId) {
+    return isAway ? refused(`It is in the cloud, and this terminal shows it as it was before. Type /clear, then /lumid:sessions ${ref.id}`) : { status: 'done', reason: 'It is already open here.' }
+  }
 
   const machine = plain(a.machine, 100)
-  if (machine !== '' && machine !== d.machine) return refused(`It was last used on ${machine}. ${elsewhere}`)
+  if (machine !== '' && machine !== d.machine && !isAway) return refused(`It was last used on ${machine}. ${elsewhere}`)
 
   let running: Running[]
   try { running = await d.running() } catch { return refused('Could not check whether it is already open in another terminal, so nothing was opened.') }
@@ -66,8 +74,8 @@ export async function plan(refText: unknown, d: SwapDeps): Promise<Outcome | Tar
 
   const dir = typeof a.project_dir === 'string' && a.project_dir.startsWith('/') && plain(a.project_dir, 1000) === a.project_dir ? a.project_dir : ''
   const command = dir === here.root ? '' : `${dir === '' ? '' : `cd ${quote(dir)} && `}claude --resume ${id}`
-  if (command !== '' && holder === null) return refused(`It belongs to another folder. Run: ${command}`)
-  return { holder, command, ref: ref.text, app, experiment: ref.kind === 'experiment' ? ref.id : '', sessionId: id, projectDir: dir, cloneUrl }
+  if (command !== '' && holder === null && !isAway) return refused(`It belongs to another folder. Run: ${command}`)
+  return { holder, isAway, command, ref: ref.text, app, experiment: ref.kind === 'experiment' ? ref.id : '', sessionId: id, projectDir: dir, cloneUrl }
 }
 
 /** Studio knows by these first words that the session is still open elsewhere, and then offers no command that would split it. */
@@ -120,6 +128,8 @@ export class Swapper {
     if ('status' in first) return first
     const name = first.experiment || first.ref
     let held: Target | null = first.holder === null ? null : first
+    let away: Target | null = first.isAway ? first : null
+    let opens = ''
     const busy = refused('This terminal stayed busy for 10 minutes. Press the button again.')
     for (;;) {
       if (me.stop) return cancelled
@@ -136,6 +146,15 @@ export class Swapper {
         held = null
         continue
       }
+      if (away !== null) {
+        const back = await d.bring(away.sessionId, () => me.stop, state => { this.moving = state }).finally(() => { this.moving = null })
+        if ('status' in back) return back
+        if (away.command !== '') return refused(`It is back. Run: ${away.command.replace(away.sessionId, back.sessionId)}`)
+        // Its notes still name the conversation that was sent, which can be another one now.
+        opens = back.sessionId
+        away = null
+        continue
+      }
       await d.save()
       if (me.stop) return cancelled
       // The person may have started a turn, or opened the session elsewhere, while the notes were saved.
@@ -146,8 +165,9 @@ export class Swapper {
       if (me.stop) return cancelled
       me.isLoading = true
       try {
-        const r = await d.load(target.sessionId)
-        if (r.id !== target.sessionId) return refused(`Claude Code did not open it${r.skip ? `: ${plain(r.skip, 200)}` : '.'}`)
+        const id = opens || target.sessionId
+        const r = await d.load(id)
+        if (r.id !== id) return refused(`Claude Code did not open it${r.skip ? `: ${plain(r.skip, 200)}` : '.'}`)
       } catch (error) {
         me.isLoading = false
         const why = error instanceof Error ? error.message : ''
@@ -156,7 +176,7 @@ export class Swapper {
         if (/no session of that id/.test(why)) return refused('Its conversation is no longer saved on this machine.')
         return refused('Claude Code could not open it.')
       }
-      await d.opened(target)
+      await d.opened({ ...target, sessionId: opens || target.sessionId })
       return { status: 'done', reason: '' }
     }
   }
@@ -187,6 +207,6 @@ export class Swapper {
       if ((await d.now()) > until) return refused('The other terminal let go of it, but Claude Code still lists it as open. Try again.')
       await d.sleep(500)
     }
-    return target.command === '' ? null : refused(`It is closed there. Run: ${target.command}`)
+    return target.command === '' || target.isAway ? null : refused(`It is closed there. Run: ${target.command}`)
   }
 }

@@ -30,6 +30,7 @@ export const register: Register = (on, options) => {
         read: path => $.fs.read(path),
         readBytes: async (path, offset, length) => (await $.fs.read(path, { as: 'bytes', offset, length })).base64,
         write: (path, text) => $.fs.write(path, text),
+        writeBytes: (path, base64) => $.fs.write(path, { base64 }),
         remove: path => $.fs.remove(path),
         stat: path => $.fs.stat(path),
       },
@@ -52,6 +53,10 @@ export const register: Register = (on, options) => {
         root: () => $.session.root(),
         state: async () => (await $.session.info()).state?.status ?? 'idle',
         transcriptPath: async () => (await $.session.info()).transcriptPath,
+        facts: async () => {
+          const i = await $.session.info()
+          return { isRemote: i.isWorkspaceRemote === true, rules: i.dataRules ?? [], isKnown: i.dataRules !== undefined, mode: (await $.state.get({ plugin: 'engine', key: 'mode' })).value ?? '' }
+        },
         messages: async args => {
           const rows = await $.session.messages(args)
           return 'deny' in rows ? null : rows

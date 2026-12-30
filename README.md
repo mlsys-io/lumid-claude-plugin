@@ -1,7 +1,7 @@
 # Lumid for Claude Code
 
 Keeps short working notes of your Claude Code sessions in your own Lumid Workspace app, shows them in the research graph in Lumid Studio, and opens
-a session in your terminal when you press its button there.
+a session in your terminal when you press its button there. A session can also go on in the cloud while your computer is off.
 
 If Lumid is down, Claude Code works as usual. The plugin makes no prompt, turn or exit wait for Lumid.
 
@@ -43,6 +43,7 @@ have no helper), and Claude Code's own configuration gets it for the `lumid` MCP
 |---|---|
 | `/lumid:login` | Signs this computer in, by approving it on lum.id |
 | `/lumid:sessions` | Lists your sessions. Add a number or name to switch to one. If it is open in another terminal, it can be moved here |
+| `/lumid:sessions send [what to do]` | Lets this session go on in a Lumid sandbox, after asking, so that you can turn your computer off. `/lumid:sessions <name>` brings it back |
 | `/lumid:new <title> [--area <area>]` | Creates a session, after asking. With its own git worktree, which this terminal then moves to, or for this terminal as it is |
 | `/lumid:done` | Merges the notes to `main` and marks the session as concluded, after asking. Your code stays as it is |
 | `/lumid:report <text>` | Shows you exactly what will be sent, then sends it to Lumid as a problem report |
@@ -108,9 +109,38 @@ you had half typed there stays there. When the session belongs to another folder
 terminals talk through the plugin's own storage on your machine; Lumid is not told. A terminal that does not answer within ten seconds, for example with a
 version of this plugin before 0.5.0, keeps its session.
 
+## Letting a session go on in the cloud
+
+`/lumid:sessions send run the tests and fix what fails` moves the session of this terminal into a sandbox at Lumid, where Claude goes on with those words. Without
+words it is told to continue with the next steps. Leave the computer on until the terminal says that it arrived, usually after one to three minutes; then you can turn it off.
+
+**The whole conversation leaves your computer for this**, with everything Claude read in it. So it asks every time, and shows:
+
+- how big the conversation is, and how many places in it look like a key or password;
+- your code: the last 50 commits of your branch, and the files that are not in a commit. Those that look like holding a secret are named. Files that git ignores stay here;
+- Claude's memory of the project. Notes that look like holding a key stay here.
+
+Your logins, settings, MCP servers, background commands and the output files of earlier subagents stay here. The only login in the sandbox is made for that one
+session: it can use Claude through Lumid and nothing else, and ends with the session. Claude there cannot push. Submodules and Git LFS files are not sent, only their references.
+Lumid keeps a record of what runs in the sandbox and of what Claude is asked and answers there, for 30 days unless you changed that. You and Lumid's admins can read it.
+
+- **Permissions** are as they were here, but auto mode does not work there: Claude then edits files by itself and asks before commands. Nobody answers for you: when Claude has a question, the session waits until you bring it back.
+- **Time:** at most 8 hours. Claude ends two minutes before that, and the sandbox then sleeps for a week with everything in it. When Claude is done or waits and
+  this computer is on, the terminal says so and the sandbox goes to sleep at once. Otherwise it runs, and costs, until the 8 hours are over.
+- **One at a time.** Bring one back before you send the next.
+
+**Bringing it back:** `/lumid:sessions <name>`, or its button in Studio, on the computer it was sent from. It says how the session stands and asks. Then the conversation goes on
+in your terminal, and the code is in place as it was there, committed or not. Nothing you changed in the meantime is overwritten: then the code comes on a branch `cloud/<name>`,
+changed memory notes are saved beside yours, and a conversation that went on here too stays, with the one from the cloud as another conversation.
+Changes to files that can start programs by themselves, such as `.mcp.json` or anything in `.claude`, also come on a branch, for you to look at first.
+What you had staged is no longer staged; the files are the same.
+
+If sending fails, for example because the computer went to sleep, nothing here has changed, and the conversation opens again.
+
 ## What is sent to Lumid
 
-Only while a token is set. **Your code is sent only by `/lumid:check` and `/lumid:preview`**, after you agreed for that repository.
+Only while a token is set. **Your code is sent only by `/lumid:check` and `/lumid:preview`**, after you agreed
+for that repository, **and by `/lumid:sessions send`**, which asks every time and also sends the conversation.
 
 | What | When | Where it goes |
 |---|---|---|
@@ -122,6 +152,8 @@ Only while a token is set. **Your code is sent only by `/lumid:check` and `/lumi
 | **Your code: every file of the last commit**, and the commands from `.lumid.json` | `/lumid:check` and `/lumid:preview` | Sandboxes at Lumid. The files are gone when a sandbox stops. As for every sandbox, Lumid keeps a record of what ran, with its output, for 30 days unless you changed that; you and Lumid's admins can read it |
 | The commit's first 8 characters and the names of the checks, as labels on the sandbox | With the line above | Lumid's list of your sandboxes |
 | The preview's link, with its key | While a preview runs, for sessions tied to Lumid | lum.id, shown only to you, kept 30 days or until the preview stops |
+| **The whole conversation, your code with changes that are not committed, and Claude's memory of the project** | `/lumid:sessions send`, after you agree, each time | A sandbox at Lumid, deleted when you bring the session back, and at the latest a week after its time. What runs there is recorded as described above |
+| That session's name, the machine's name, the sandbox, and whether Claude works, waits or is done | While a session is in the cloud | lum.id, kept until you bring it back, 8 days at most |
 | Your report, as shown to you | `/lumid:report`, after you agree | lum.id |
 
 The five sections are written by one call to a small Claude model, through the same account as your session. It reads the most recent messages, about
@@ -129,9 +161,9 @@ The five sections are written by one call to a small Claude model, through the s
 
 ## What is never sent to Lumid
 
-- The conversation. It stays in `~/.claude/projects` on your machine.
-- Your code, diffs, file contents and the output of commands, except by `/lumid:check` and `/lumid:preview` as described above.
-- Files that git ignores or does not track, and changes that are not committed. Not by those two commands either.
+- The conversation, except by `/lumid:sessions send`. Otherwise it stays in `~/.claude/projects` on your machine.
+- Your code, diffs, file contents and the output of commands, except by those commands as described above.
+- Files that git ignores or does not track, and changes that are not committed. `/lumid:sessions send` sends the last two, and says how many.
 - Your `gh` login, your Claude login, and environment variables. Your Lumid token is not put into sandboxes.
 
 The notes are a summary, so they can mention what was said in the conversation, including names of files, people or customers. Read them in your app if
@@ -158,9 +190,9 @@ line above the prompt says so. It cannot recognise every secret, for example an 
 ```
 claude plugin validate .
 claude plugin test .
-python3 -I tests/e2e.py              # and with --login, --move and --move-busy, which can run at the same time
+python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --cloud, --cloud-again, --cloud-trouble, which can run at the same time
 ```
 
 The last one runs the real Claude Code in tmux with a throwaway home, config and token, against the small servers in `tests/fake`. It makes no real
 model call and touches nothing of yours. Its sandboxes are folders on your machine, and the guard of a preview is only acted there. Never start
-`hooks/preview_proxy.py` outside a sandbox: it stops every program of the app's user.
+`hooks/preview_proxy.py` outside a sandbox: it stops every program of the app's user, and `hooks/cloud_runner.py setup` there writes over a repository.

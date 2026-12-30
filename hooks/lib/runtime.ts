@@ -9,6 +9,8 @@ import type { Host } from './host'
 import type { Notes, Row } from './notes'
 import { parseNotes, parseReply, renderBody, SCHEMA, SECTIONS, SYSTEM, transcript } from './notes'
 import { isCloneUrl, isSafeBase, isSlug, lastTitle, parseRef, plain, quote, slugify } from './refs'
+import { Cloud, stateWords } from './cloud'
+import type { Session } from './cloud'
 import { Runs } from './runs'
 import { Sandboxes } from './sandbox'
 import { assertClean, clean, MASK, SecretError } from './secrets'
@@ -49,6 +51,7 @@ export class Runtime {
   swapper: Swapper
   private giver: Giver
   runs: Runs | null = null
+  private cloud: Cloud | null = null
 
   private failures = 0
   /** Why Lumid turned the token down, in words for the person; '' while it is accepted. */
@@ -87,10 +90,17 @@ export class Runtime {
       ask: (question, options) => this.ask(question, options),
       take: (id, isStopped) => take(host.store, host.clock, id, this.root, isStopped),
       load: id => host.session.load(id),
+      away: id => this.cloud?.away(id) ?? Promise.resolve('no' as const),
+      bring: (id, isStopped, moving) => {
+        if (this.cloud === null) throw new ApiError(0)
+        return this.cloud.bring(id, isStopped, moving)
+      },
       opened: async t => {
         if (t.experiment !== '') await this.bind(t.sessionId, { ref: `experiment:${t.app}/${t.experiment}`, app: t.app, experiment: t.experiment, workflow: '', cloneUrl: t.cloneUrl })
         if (this.binding === null) this.sessionId = '' // the heartbeat was here first, before it was tied
         await this.adopt()
+        const news = this.cloud?.takeNews() ?? ''
+        if (news !== '') host.log(news)
       },
       notice: async text => { this.pending = text; await this.draw() },
       sleep: ms => host.clock.sleep(ms),
@@ -121,6 +131,7 @@ export class Runtime {
   cancel(): void {
     this.swapper.cancel()
     this.giver.cancel()
+    this.cloud?.cancel()
   }
 
   // ---- start
@@ -143,8 +154,22 @@ export class Runtime {
     const uname = await host.process.run(['uname', '-n'], { cwd: '/', timeoutMs: 3_000 }).catch(() => null)
     this.machine = plain(uname?.stdout, 100)
     this.swapper = new Swapper({ ...this.swapper.deps, machine: this.machine })
+    const boxes = new Sandboxes(host, this.settings.lumidUrl, this.settings.token)
+    this.cloud = new Cloud({
+      host, boxes, home: this.home, api: () => this.need(), machine: () => this.machine, binding: () => this.binding,
+      ask: (question, options) => this.ask(question, options),
+      notice: async text => { this.pending = text; await this.draw() },
+      leave: (id, isStopped) => this.leave(id, isStopped),
+      reopen: async id => {
+        if (await this.readState() !== 'idle' || (await host.session.messages({ last: 1 }))?.length !== 0) return false
+        const isOpen = (await host.session.load(id)).id === id
+        await this.adopt()
+        return isOpen
+      },
+      bind: (id, binding) => this.bind(id, binding),
+    })
     this.runs = new Runs({
-      host, home: this.home, boxes: new Sandboxes(host, this.settings.lumidUrl, this.settings.token),
+      host, home: this.home, boxes,
       owners: () => (this.binding === null ? [this.sessionId] : [this.binding.ref, this.sessionId]),
       ask: (question, options) => this.ask(question, options),
       changed: () => {
@@ -159,6 +184,27 @@ export class Runtime {
     host.clock.every(HOUSEKEEPING, () => void this.housekeeping())
     void this.housekeeping()
     host.clock.after(20_000, () => void this.catchUp())
+  }
+
+  /** Lets go of the conversation once its turn has ended and its notes are saved. This terminal then has an empty one. */
+  private async leave(id: string, isStopped: () => boolean): Promise<boolean> {
+    const { host } = this
+    const until = (await host.clock.now()) + 10 * 60_000
+    const isHere = async () => (await host.session.id()) === id
+    while (!isStopped() && (await host.clock.now()) < until && await isHere()) {
+      if (await this.readState() !== 'idle') { await host.clock.sleep(300); continue }
+      await this.saveBounded(8_000)
+      if (isStopped() || await this.readState() !== 'idle' || !(await isHere())) continue
+      const name = this.binding?.experiment ?? ''
+      const isOurs = name !== '' && this.name === name
+      const cleared = await host.session.clear().catch(() => null)
+      if (cleared === null) { await host.clock.sleep(300); continue } // a turn or a dialog began in between
+      if (cleared.id === undefined) return false
+      await this.adopt()
+      if (isOurs) await this.unname().catch(() => {})
+      return true
+    }
+    return false
   }
 
   private need(): Api {
@@ -191,6 +237,8 @@ export class Runtime {
     if (this.runs !== null) { this.runs.previewAt = 0; await this.runs.load().catch(() => {}) }
     await this.draw()
     if (this.binding !== null) { void this.save(false); void this.nameIt().catch(() => {}) }
+    const sent = await this.cloud?.sent(id).catch(() => null)
+    if (sent) this.host.log(`${sent.name} is in the cloud. This is how it was before, and what you say here does not reach it. To bring it back: /clear, then /lumid:sessions ${sent.name}`)
   }
 
   /** Claude Code then shows the Lumid session's name where it shows its own. Once for each conversation, and never over a name that the
@@ -427,6 +475,7 @@ export class Runtime {
         this.prsDue = now + (prs === null ? 600_000 : prs.some(p => p.checks === 'running') ? 60_000 : 300_000)
       }
       await this.runs?.look().catch(() => {})
+      await this.cloud?.look().catch(() => {})
       await this.draw()
       if (this.isDirty && this.binding !== null && now - this.lastSummary >= SAVE_EVERY && this.failures === 0) await this.save(true)
     } catch { /* the next round tries again */ } finally { this.isKeeping = false }
@@ -601,6 +650,9 @@ export class Runtime {
   }
 
   private async sessions(pick: string): Promise<string> {
+    const send = /^send(?:\s+([\s\S]+))?$/.exec(pick)
+    if (this.cloud?.isSending) return 'A session is being sent to the cloud. Wait until it arrived, or press 0 to cancel.'
+    if (send && this.cloud !== null) return this.cloud.send((send[1] ?? '').trim())
     const app = await this.appBinding()
     if (pick !== '') {
       const id = /^\d+$/.test(pick) ? this.listed[Number(pick) - 1] : pick
@@ -616,6 +668,7 @@ export class Runtime {
     const ws = this.space(app)
     const heads = await ws.fetch()
     const open = await this.need().call('GET', '/me/terminals').then(v => (v as { terminals?: Terminal[] }).terminals ?? [], () => [] as Terminal[])
+    const cloud: Session | null = await this.cloud?.status().catch(() => null) ?? null
     const all = await Promise.all([...heads].filter(([b]) => b.startsWith('cc/') && isSlug(b.slice(3))).map(async ([b, sha]) => {
       const source = await ws.read(sha, `notes/${b.slice(3)}.md`).catch(() => null)
       try { return source === null ? null : parseNotes(source) } catch { return null }
@@ -627,12 +680,13 @@ export class Runtime {
       ...rows.map((n, i) => {
         const last = n.claude_sessions[0]
         const terminal = open.find(t => t.ref === `experiment:${app.app}/${n.experiment}`)
-        const where = this.binding?.experiment === n.experiment ? 'open here'
+        const where = cloud !== null && n.claude_sessions.some(c => c.id === cloud.claude_session_id) ? `in the cloud, where it ${stateWords(cloud)}`
+          : this.binding?.experiment === n.experiment ? 'open here'
           : terminal ? `open in ${plain(terminal.name, 60)} on ${plain(terminal.machine, 60)}`
           : last ? `${plain(last.machine, 60)}:${plain(last.project_dir, 120)}` : 'not started'
         return `${i + 1}. ${n.experiment}  ${plain(n.updated_at, 16).replace('T', ' ')}  ${where}`
       }),
-      'Switch with /lumid:sessions <number or name>.',
+      'Switch with /lumid:sessions <number or name>. Let this one go on in the cloud with /lumid:sessions send.',
     ].join('\n')
   }
 

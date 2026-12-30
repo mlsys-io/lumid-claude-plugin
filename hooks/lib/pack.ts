@@ -9,8 +9,8 @@ import { FILE, REPO_DIR } from './recipe'
 const MOST = 100 * CHUNK // 52 MB packed
 
 /** Shapes of real keys, for `git grep`; and names of files that hold them. */
-const KEYS = '(gh[a-z]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|lm_[a-z]+_[A-Za-z0-9_-]{12,}|bk_(live|test)_[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}|(AKIA|ASIA)[A-Z0-9]{16}|BEGIN [A-Z ]*PRIVATE KEY)'
-const KEY_FILE = /(?:^|\/)(?:\.env(?:\.(?!example$|sample$|template$|dist$)[^/]*)?|id_(?:rsa|dsa|ecdsa|ed25519)|[^/]+\.(?:pem|p12|pfx|key|pat|keystore)|\.npmrc|\.pypirc|\.netrc|credentials\.json)$/i
+export const KEYS = '(gh[a-z]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|lm_[a-z]+_[A-Za-z0-9_-]{12,}|bk_(live|test)_[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}|(AKIA|ASIA)[A-Z0-9]{16}|BEGIN [A-Z ]*PRIVATE KEY)'
+export const KEY_FILE = /(?:^|\/)(?:\.env(?:\.(?!example$|sample$|template$|dist$)[^/]*)?|id_(?:rsa|dsa|ecdsa|ed25519)|[^/]+\.(?:pem|p12|pfx|key|pat|keystore)|\.npmrc|\.pypirc|\.netrc|credentials\.json)$/i
 
 export type Tree = {
   dir: string; common: string; head: string; branch: string

@@ -25,10 +25,11 @@ BARE = ROOT / "git" / "me" / "workspace.git"
 LOCK = threading.Lock()
 TERMINALS, REQUESTS, ANSWERS, WORK, FEEDBACK = {}, {}, {}, {}, []
 BOXES, JOBS = {}, {}
-MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0}
+MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "life": 8 * 3600}
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = r"[a-z0-9][a-z0-9_-]{0,62}"
 STATES = {"idle", "busy", "waiting"}
+CLOUD = {"session": None, "token": "", "states": []}  # one at a time
 LOGINS = {}  # device code -> what is asked
 HEARTBEAT = {"terminal_id", "name", "machine", "project_dir", "claude_session_id", "ref", "state", "plugin_version", "work"}
 
@@ -106,6 +107,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path.startswith("/_test/"):
             return self.control(u.path[7:], body)
         if "/v1/messages" in u.path:
+            if u.path.startswith("/claude/") and (CLOUD["session"] is None or self.headers.get("Authorization") != f"Bearer {CLOUD['token']}"):
+                return self.answer(401, {"type": "error", "error": {"type": "authentication_error", "message": "token"}})
             return self.model(body)
         if MODE["slow"]:
             time.sleep(MODE["slow"])
@@ -120,6 +123,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(403, b"This preview is private", "text/html") if m[1] == "47000" and BOXES[m[2]]["state"] == "running" else self.answer(502, {"message": "port is not open"})
         if u.path.startswith("/api/v1/identity/claude-code/login/"):
             return self.login(u.path.rsplit("/", 1)[1], json.loads(body))
+        if m := re.fullmatch(r"/api/v1/me/cloud-sessions/([^/]+)/state", u.path):  # the session's own token, and only here
+            with LOCK:
+                if self.headers.get("Authorization") != f"Bearer {CLOUD['token']}" or not CLOUD["token"]:
+                    return self.answer(401, {})
+                q = json.loads(body)
+                CLOUD["session"].update(state=q["state"], needs=q["needs"])
+                CLOUD["states"].append(q["state"])
+                return self.answer(200, {"next_state_sec": 60})
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self.answer(401, {"error": "token"})
         if u.path == "/mcp/":
@@ -167,6 +178,23 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/refs/resolve":
                 r = resolve(parse_qs(u.query).get("ref", [""])[0])
                 return self.answer(200 if r else 404, r or {"error": "unknown ref"})
+            if path == "/cloud-sessions" and method == "GET":
+                return self.answer(200, {"session": CLOUD["session"]})
+            if path == "/cloud-sessions" and method == "POST":
+                if CLOUD["session"]:
+                    return self.answer(409, {"session": CLOUD["session"]})
+                if set(body) != {"sandbox_id", "claude_session_id", "ref", "name", "machine"} or body["sandbox_id"] not in BOXES:
+                    return self.answer(400, {})
+                stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+                CLOUD["session"] = {"id": str(uuid.uuid4()), **body, "started_at": stamp(now), "ends_at": stamp(now + MODE["life"]), "state": "starting", "needs": "", "last_seen": stamp(now)}
+                CLOUD["token"] = "lm_pat_live_" + uuid.uuid4().hex
+                return self.answer(201, {"session": CLOUD["session"], "token": CLOUD["token"], "next_state_sec": 60})
+            if method == "DELETE" and path.startswith("/cloud-sessions/"):
+                if not CLOUD["session"] or path.rsplit("/", 1)[1] != CLOUD["session"]["id"]:
+                    return self.answer(404, {})
+                box = CLOUD["session"]["sandbox_id"]
+                CLOUD.update(session=None, token="")
+                return self.answer(200, {"ok": True, "sandbox_id": box})
             if method == "POST" and path == "/terminals/heartbeat":
                 if MODE["status"]:
                     return self.answer(MODE["status"], {"ret_code": 1000 + MODE["status"], "message": "no"})
@@ -228,6 +256,8 @@ class Handler(BaseHTTPRequestHandler):
                 return {"sandboxes": [{"id": k, "metadata": b["metadata"]} for k, b in BOXES.items() if b["state"] == "running"]}
             bid = a["sandbox_id"]
             box = BOXES.get(bid)
+            if box and box["metadata"].get("cloud_session"):
+                return self.cloud_box(tool, a, bid, box)
             if box is None or box["state"] != "running":
                 raise LookupError("not_found: no such sandbox")
             folder = ROOT / "boxes" / bid
@@ -265,6 +295,59 @@ class Handler(BaseHTTPRequestHandler):
                 return {"processes": [{"process_id": a["process_id"], "state": "running" if code is None else "exited", **({} if code is None else {"exit_code": code}), "log_tail": tail}]}
         raise LookupError(f"unknown_tool: {tool}")
 
+    def cloud_box(self, tool, a, bid, box):
+        """A session's sandbox. Its commands really run, with a home of its own; the project lies in that home too, since this is one machine."""
+        home = ROOT / "boxes" / bid
+        key = lambda p: re.sub(r"[^A-Za-z0-9]", "-", str(p))
+        into = lambda t: t.replace("/home/user", str(home)).replace(str(ROOT / "proj"), str(home / "top")).replace(key(ROOT / "proj"), key(home / "top"))
+        if box["state"] in ("killed", "expired"):
+            raise LookupError("not_found: no such sandbox")
+        if tool == "sandbox_get":
+            return {"id": bid, "state": box["state"]}
+        if tool == "sandbox_kill":
+            box["state"] = "killed"
+            for j in JOBS.values():
+                if j["box"] == bid:
+                    j["run"].terminate()
+            return {"state": "killed"}
+        if tool == "sandbox_resume":
+            box.update(state="running", timeout=a["timeout_s"])
+            return {"state": "running"}
+        if box["state"] != "running":
+            raise LookupError("sandbox_not_running: it is paused")
+        if tool == "sandbox_set_timeout":
+            box["timeout"] = a["timeout_s"]
+            return {"state": "running"}
+        if tool == "sandbox_write_file":
+            if a["path"].split("/")[-2] == "up" and MODE["asleep_after"]:
+                MODE["asleep_after"] -= 1
+                if not MODE["asleep_after"]:
+                    box["state"] = "paused"
+            path = Path(into(a["path"]))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b64decode(a["content"]) if a.get("encoding") == "base64" else into(a["content"]).encode())
+            box["files"] = [*box.get("files", []), a["path"]]
+            return {"bytes": len(a["content"])}
+        if tool == "sandbox_read_file":
+            return {"content": b64encode(Path(into(a["path"])).read_bytes()).decode(), "encoding": "base64", "truncated": False}
+        if tool == "sandbox_process_list":
+            job = JOBS[a["process_id"]]
+            code = job["run"].poll()
+            tail = (ROOT / f"{a['process_id']}.log").read_text(errors="replace")[-a.get("tail_bytes", 0):]
+            return {"processes": [{"process_id": a["process_id"], "state": "running" if code is None else "exited", **({} if code is None else {"exit_code": code}), "log_tail": tail}]}
+        env = {"HOME": str(home), "PATH": f"{ROOT}/bin:{os.environ['PATH']}", "LANG": "C.UTF-8"}
+        box["commands"].append({"command": a["command"], "user": a.get("user"), "env": a.get("env"), "cwd": a.get("cwd")})
+        script = "chown() { :; }\n" + into(a["command"])
+        if not a.get("background"):
+            r = subprocess.run(["bash", "-c", script], cwd=home, env=env, capture_output=True, text=True)
+            return {"exit_code": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
+        job = f"bg-{len(JOBS):08}"
+        JOBS[job] = {"box": bid, "run": subprocess.Popen(["bash", "-c", "exec 2>&1\n" + script], cwd=home, env=env, stdout=open(ROOT / f"{job}.log", "wb"))}
+        if MODE["lose_start"] and a["command"].endswith(" run"):
+            MODE["lose_start"], MODE["down"] = False, True
+            raise LookupError("sandbox_unreachable: no answer")
+        return {"process_id": job, "state": "running"}
+
     def control(self, what, body):
         q = json.loads(body or b"{}")
         with LOCK:
@@ -276,9 +359,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answer(200, {"request_id": rid})
             if what == "login":  # the page on lum.id
                 next(v for v in LOGINS.values() if v["code"] == q["code"])["state"] = q["state"]
+            if what == "box":
+                BOXES[q["id"]].update(q["set"])
             if what == "mode":
                 MODE.update(q)
-            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "feedback": FEEDBACK, "logins": list(LOGINS.values()),
+            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "feedback": FEEDBACK, "logins": list(LOGINS.values()), "cloud": CLOUD["session"], "cloud_token": CLOUD["token"], "cloud_states": CLOUD["states"],
                                      "boxes": {k: {n: v for n, v in b.items() if n != "pieces"} for k, b in BOXES.items()}})
 
     def serve_git(self, u, body):
@@ -316,6 +401,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             slow = any("SLOW" in json.dumps(m) for m in q["messages"][-3:]) and "FAKE" not in json.dumps(q["messages"][-1])
             text = "slow " * 40 if slow else "FAKE REPLY"
+        said = json.dumps(q["messages"])
+        use = q.get("tools") and "ASKME" in said and "tool_result" not in said and "FAKE" not in said.rsplit("ASKME", 1)[1]
         usage = {"input_tokens": 10, "output_tokens": 5}
         message = {"id": f"msg_{uuid.uuid4().hex[:12]}", "type": "message", "role": "assistant", "model": q["model"], "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}
         if not q.get("stream"):
@@ -331,13 +418,17 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             event("message_start", message=message)
-            event("content_block_start", index=0, content_block={"type": "text", "text": ""})
-            for piece in re.findall(r"\S+\s*", text):
+            if use:  # a command that needs the person's permission
+                event("content_block_start", index=0, content_block={"type": "tool_use", "id": f"toolu_{uuid.uuid4().hex[:12]}", "name": "Bash", "input": {}})
+                event("content_block_delta", index=0, delta={"type": "input_json_delta", "partial_json": json.dumps({"command": "curl -s example.com", "description": "x"})})
+            else:
+                event("content_block_start", index=0, content_block={"type": "text", "text": ""})
+            for piece in [] if use else re.findall(r"\S+\s*", text):
                 event("content_block_delta", index=0, delta={"type": "text_delta", "text": piece})
                 if slow:
                     time.sleep(0.3)
             event("content_block_stop", index=0)
-            event("message_delta", delta={"stop_reason": "end_turn", "stop_sequence": None}, usage={"output_tokens": 5})
+            event("message_delta", delta={"stop_reason": "tool_use" if use else "end_turn", "stop_sequence": None}, usage={"output_tokens": 5})
             event("message_stop")
         except (BrokenPipeError, ConnectionResetError):
             pass
