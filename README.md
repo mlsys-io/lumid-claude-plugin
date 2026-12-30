@@ -100,12 +100,17 @@ Studio sends this plugin a reference such as `experiment:workspace/fix-login` an
 your token, waits until the current turn ends (press `0` in an empty prompt, or click Cancel, to stop it), saves the notes of the session you are in,
 and opens the other one. It never runs text or a command that came with a request.
 
-It opens a session only when that session was saved on this machine and in the same project folder. Otherwise it prints the command you can run yourself.
+It opens a session only when that session was saved on this machine. Otherwise it prints the command you can run yourself.
+
+**When the session belongs to another folder**, this terminal moves there first, as if you had typed `/cd`, so you need no command. Claude Code
+asks you about a folder it has not worked in; say no and you stay where you were, in the conversation you had. The new folder's settings, hooks and
+`CLAUDE.md` then apply, while environment variables of the old one stay set. The conversation you leave stays in its own folder. This is so for a press in
+Studio too.
 
 **When the session is open in another terminal of this machine**, it asks whether to move it here, because one conversation open in two terminals splits in
 two, and Claude Code later shows only one half. After your yes, the other terminal finishes its turn, saves its notes and starts an empty conversation, and
 then the session opens here. Both terminals show this with Cancel until it happens. Background commands go on in the terminal that started them, and a text
-you had half typed there stays there. When the session belongs to another folder, it is closed there and you get the command that opens it. The two
+you had half typed there stays there. The two
 terminals talk through the plugin's own storage on your machine; Lumid is not told. A terminal that does not answer within ten seconds, for example with a
 version of this plugin before 0.5.0, keeps its session.
 
@@ -190,7 +195,7 @@ line above the prompt says so. It cannot recognise every secret, for example an 
 ```
 claude plugin validate .
 claude plugin test .
-python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --cloud, --cloud-again, --cloud-trouble, which can run at the same time
+python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --cloud, --cloud-again, --cloud-trouble, which can run at the same time
 ```
 
 The last one runs the real Claude Code in tmux with a throwaway home, config and token, against the small servers in `tests/fake`. It makes no real

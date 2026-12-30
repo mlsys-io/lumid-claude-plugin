@@ -90,6 +90,9 @@ export class Runtime {
       ask: (question, options) => this.ask(question, options),
       take: (id, isStopped) => take(host.store, host.clock, id, this.root, isStopped),
       load: id => host.session.load(id),
+      clear: () => host.session.clear(),
+      cd: dir => host.slash('cd', dir),
+      isFolder: path => host.fs.exists(path),
       away: id => this.cloud?.away(id) ?? Promise.resolve('no' as const),
       bring: (id, isStopped, moving) => {
         if (this.cloud === null) throw new ApiError(0)
@@ -99,10 +102,14 @@ export class Runtime {
         if (t.experiment !== '') await this.bind(t.sessionId, { ref: `experiment:${t.app}/${t.experiment}`, app: t.app, experiment: t.experiment, workflow: '', cloneUrl: t.cloneUrl })
         if (this.binding === null) this.sessionId = '' // the heartbeat was here first, before it was tied
         await this.adopt()
-        const news = this.cloud?.takeNews() ?? ''
+      },
+      notice: async text => {
+        this.pending = text
+        await this.draw()
+        // At the end, also when it came back and then did not open: a line written before would go with the conversation that was left.
+        const news = text === null ? this.cloud?.takeNews() ?? '' : ''
         if (news !== '') host.log(news)
       },
-      notice: async text => { this.pending = text; await this.draw() },
       sleep: ms => host.clock.sleep(ms),
       now: () => host.clock.now(),
     })

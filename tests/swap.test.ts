@@ -5,13 +5,15 @@ import { Swapper } from '../hooks/lib/swap'
 
 const HERE = '00000000-0000-4000-8000-000000000001'
 const THERE = '00000000-0000-4000-8000-000000000002'
+const EMPTY = '00000000-0000-4000-8000-000000000003'
 const REF = 'experiment:workspace/b'
 
-type World = { answer: Record<string, unknown>; state: 'idle' | 'busy' | 'waiting'; t: number; log: string[]; onSleep: () => void } & Partial<SwapDeps>
+type World = { answer: Record<string, unknown>; state: 'idle' | 'busy' | 'waiting'; t: number; log: string[]; onSleep: () => void
+  sid: string; root: string; isDeclined: boolean } & Partial<SwapDeps>
 
 function setup(change: (w: World) => void = () => {}) {
   const w: World = {
-    state: 'idle', t: 0, log: [], onSleep: () => {},
+    state: 'idle', t: 0, log: [], onSleep: () => {}, sid: HERE, root: '/proj', isDeclined: false,
     answer: {
       ref: REF, app: 'workspace', clone_url: 'https://xp.io/me/workspace.git', checkout: { kind: 'branch', value: 'cc/b' },
       session_id: THERE, machine: 'box', project_dir: '/proj',
@@ -21,19 +23,22 @@ function setup(change: (w: World) => void = () => {}) {
   const deps: SwapDeps = {
     machine: 'box', xpUrl: 'https://xp.io',
     resolve: async () => { w.log.push('resolve'); return w.answer },
-    here: async () => ({ sessionId: HERE, root: '/proj', state: w.state }),
+    here: async () => ({ sessionId: w.sid, root: w.root, state: w.state }),
+    clear: async () => { w.log.push('clear'); w.sid = EMPTY; return { id: EMPTY } },
+    cd: async dir => { w.log.push(`cd ${dir}`); if (!w.isDeclined) w.root = dir },
+    isFolder: async () => true,
     running: async () => [],
     save: async () => { w.log.push('save') },
     ask: async (_q, options) => { w.log.push('ask'); return options[0] ?? '' },
     take: async () => { w.log.push('take'); return 'free' },
     away: async () => 'no',
     bring: async id => { w.log.push('bring'); return { sessionId: id } },
-    load: async id => { w.log.push('load'); return { id } },
+    load: async id => { w.log.push('load'); w.sid = id; return { id } },
     opened: async () => { w.log.push('opened') },
     notice: async text => { w.log.push(`notice ${text}`) },
     sleep: async ms => { w.t += ms; w.onSleep(); if (w.t > 3_600_000) throw new Error('endless') },
     now: async () => w.t,
-    ...Object.fromEntries((['running', 'save', 'load', 'resolve', 'ask', 'take', 'away', 'bring'] as const).filter(k => w[k]).map(k => [k, w[k]])),
+    ...Object.fromEntries((['running', 'save', 'load', 'resolve', 'ask', 'take', 'isFolder', 'away', 'bring'] as const).filter(k => w[k]).map(k => [k, w[k]])),
   }
   return { w, swap: new Swapper(deps) }
 }
@@ -100,11 +105,13 @@ test('Claude Code refusing for a turn is tried again, other failures are not', a
 test('refusals name the exact command', async () => {
   const other = await outcome(w => { w.answer.machine = 'laptop' })
   expect(other.reason).toBe('It was last used on laptop. Run: git clone https://xp.io/me/workspace.git && cd workspace && git switch cc/b && claude "/mcp__lumid__open experiment:workspace/b"')
-  const folder = await outcome(w => { w.answer.project_dir = '/home/me/my app' })
-  expect(folder.reason).toBe(`It belongs to another folder. Run: cd '/home/me/my app' && claude --resume ${THERE}`)
+  const folder = await outcome(w => { w.answer.project_dir = '/home/me/my app'; w.isFolder = async () => false })
+  expect(folder.reason).toBe("Its folder '/home/me/my app' is not on this machine any more. Run: git clone https://xp.io/me/workspace.git && cd workspace && git switch cc/b && claude \"/mcp__lumid__open experiment:workspace/b\"")
+  const unknown = await outcome(w => { w.answer.project_dir = null })
+  expect(unknown.reason).toBe(`It belongs to another folder. Run: claude --resume ${THERE}`)
   const row = (kind: string) => async () => [{ sessionId: THERE, kind, id: 'ab12', name: 'proj-07', pid: 7 }]
   expect((await outcome(w => { w.running = row('background') })).reason).toBe('It is running in the background. Run: claude attach ab12')
-  for (const r of [other, folder]) expect(r.log).not.toContain('load')
+  for (const r of [other, folder, unknown]) expect(r.log).not.toContain('load')
 })
 
 test('open in another terminal: asks, has it let go, then opens it here', async () => {
@@ -119,9 +126,40 @@ test('open in another terminal: asks, has it let go, then opens it here', async 
 
   let question = ''
   const folder = await outcome(w => { held(w); w.answer.project_dir = '/other'; w.ask = async (q, options) => { question = q; return options[0] ?? '' } })
-  expect(question).toContain('belongs to another folder')
-  expect(folder.reason).toBe(`It is closed there. Run: cd /other && claude --resume ${THERE}`)
-  expect(folder.log).not.toContain('load')
+  expect(question).toContain('This terminal then moves to its folder, /other.')
+  expect(folder.status).toBe('done')
+
+  const stayed = await outcome(w => { held(w); w.answer.project_dir = '/other'; w.isDeclined = true })
+  expect(stayed.reason).toBe(`It is closed there, and you stayed in this folder. Run: cd /other && claude --resume ${THERE}`)
+})
+
+const steps = (log: string[]) => log.filter(l => !l.startsWith('notice'))
+
+test('another folder: leaves the conversation where it is, moves, then loads', async () => {
+  const { w, swap } = setup(x => { x.answer.project_dir = '/other' })
+  expect((await swap.open('r', REF)).status).toBe('done')
+  expect(steps(w.log)).toEqual(['resolve', 'save', 'resolve', 'clear', 'cd /other', 'load', 'opened'])
+  expect([w.root, w.sid]).toEqual(['/other', THERE])
+  expect(swap.moving).toBe(null)
+})
+
+test('the person says no to the folder: back in the conversation they had', async () => {
+  const { w, swap } = setup(x => { x.answer.project_dir = '/other'; x.isDeclined = true })
+  expect(await swap.open('r', REF)).toEqual({ status: 'cancelled', reason: 'Nothing was moved.' })
+  expect(steps(w.log)).toEqual(['resolve', 'save', 'resolve', 'clear', 'cd /other', 'load'])
+  expect([w.root, w.sid]).toEqual(['/proj', HERE])
+})
+
+test('it does not load after the move: back to the folder and the conversation', async () => {
+  const { w, swap } = setup(x => {
+    x.answer.project_dir = '/other'
+    x.load = async id => { if (id === THERE) throw new Error('no session of that id is saved for this project'); x.sid = id; return { id } }
+  })
+  expect((await swap.open('r', REF)).reason).toBe('Its conversation is no longer saved on this machine.')
+  expect([w.root, w.sid]).toEqual(['/proj', HERE])
+
+  const stuck = await outcome(x => { x.answer.project_dir = '/other'; x.load = async () => { throw new Error('boom') } })
+  expect(stuck.reason).toBe('Claude Code could not open it. Your conversation is saved: /resume brings it back.')
 })
 
 test('Studio is told that a move needs the person, then that it is under way', async () => {
@@ -211,10 +249,13 @@ test('in the cloud, and the conversation went on here too: the one that came bac
   expect(seen).toEqual([OTHER])
 })
 
-test('in the cloud, of another folder: it comes back, and the command names it', async () => {
-  const r = await outcome(w => { w.answer.project_dir = '/else'; w.away = async () => 'ours' })
-  expect(r.reason).toBe(`It is back. Run: cd /else && claude --resume ${THERE}`)
-  expect(r.log).not.toContain('load')
+test('in the cloud, of another folder: it comes back, and this terminal moves there', async () => {
+  const back = (w: World) => { let isAway = true; w.answer.project_dir = '/other'; w.away = async () => (isAway ? 'ours' : 'no'); w.bring = async id => { w.log.push('bring'); isAway = false; return { sessionId: id } } }
+  const r = await outcome(back)
+  expect(r.status).toBe('done')
+  expect(steps(r.log)).toEqual(['resolve', 'bring', 'save', 'resolve', 'clear', 'cd /other', 'load', 'opened'])
+  const stayed = await outcome(w => { back(w); w.isDeclined = true })
+  expect(stayed.reason).toBe(`It is back from the cloud, and you stayed in this folder. Run: cd /other && claude --resume ${THERE}`)
 })
 
 test('in the cloud, sent from another machine: bring says so', async () => {
