@@ -134,7 +134,7 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('command.run', { command: ['lumid:login', 'lumid:sessions', 'lumid:new', 'lumid:check', 'lumid:preview', 'lumid:done', 'lumid:report'] }, async ($, e) => ({
+  on('command.run', { command: ['lumid:login', 'lumid:sessions', 'lumid:results', 'lumid:new', 'lumid:check', 'lumid:preview', 'lumid:done', 'lumid:report'] }, async ($, e) => ({
     text: lumid === null ? 'Lumid works in a terminal session only.' : await lumid.command(e.command.slice('lumid:'.length), e.args),
   }))
 

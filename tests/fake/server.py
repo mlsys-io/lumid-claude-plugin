@@ -178,6 +178,14 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/refs/resolve":
                 r = resolve(parse_qs(u.query).get("ref", [""])[0])
                 return self.answer(200 if r else 404, r or {"error": "unknown ref"})
+            if method == "GET" and (m := re.fullmatch(r"/apps/([a-z-]+)/experiments/([a-z0-9-]+)", path)):
+                if m[1] == "quant" and m[2] == "alpha":
+                    return self.answer(200, {"data": {"id": "alpha", "title": "Alpha", "hypothesis": "Tuned is better", "status": "active", "metric_name": "pnl_per_lot", "arms": [{"id": "base"}, {"id": "tuned"}, {"id": "third"}],
+                                                      "state": {"baseline": "base", "higher_is_better": True, "verdict": "tuned leads", "variants": {"base": {"mean": 1.23456, "n": 8}, "tuned": {"mean": 2, "n": 1}}}}})
+                known = m[1] == "workspace" and git("show", f"main:experiments/{m[2]}.yaml").returncode == 0
+                return self.answer(200, {"data": {"id": m[2], "title": m[2], "status": "active", "state": {}, "arms": []}}) if known else self.answer(404, {})
+            if method == "GET" and path == "/apps/workspace/work":
+                return self.answer(200, {"work": WORK})
             if path == "/cloud-sessions" and method == "GET":
                 return self.answer(200, {"session": CLOUD["session"]})
             if path == "/cloud-sessions" and method == "POST":
