@@ -13,6 +13,10 @@
       "docker": true,
       "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 tests/e2e.py --login"
     },
+    "e2e-folder": {
+      "docker": true,
+      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 tests/e2e.py --folder"
+    },
     "e2e-move": {
       "docker": true,
       "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 tests/e2e.py --move"

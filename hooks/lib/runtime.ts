@@ -87,6 +87,9 @@ export class Runtime {
       ask: (question, options) => this.ask(question, options),
       take: (id, isStopped) => take(host.store, host.clock, id, this.root, isStopped),
       load: id => host.session.load(id),
+      clear: () => host.session.clear(),
+      cd: dir => host.slash('cd', dir),
+      isFolder: path => host.fs.exists(path),
       opened: async t => {
         if (t.experiment !== '') await this.bind(t.sessionId, { ref: `experiment:${t.app}/${t.experiment}`, app: t.app, experiment: t.experiment, workflow: '', cloneUrl: t.cloneUrl })
         if (this.binding === null) this.sessionId = '' // the heartbeat was here first, before it was tied

@@ -9,8 +9,6 @@ export type Running = { sessionId: string; kind: string; id: string; name: strin
 export type Target = { ref: string; app: string; experiment: string; sessionId: string; projectDir: string; cloneUrl: string
   /** The other terminal of this machine that has it open. */
   holder: Running | null
-  /** The command that opens it, when it belongs to another folder than this one. */
-  command: string
 }
 
 export type SwapDeps = {
@@ -27,6 +25,11 @@ export type SwapDeps = {
   /** Has the other terminal let go of the conversation. */
   take(sessionId: string, isStopped: () => boolean): Promise<Taken>
   load(id: string): Promise<{ id?: string | undefined; skip?: string | undefined }>
+  /** Leaves the conversation, which stays saved, for an empty one. */
+  clear(): Promise<{ id?: string | undefined; skip?: string | undefined }>
+  /** `/cd`, as if the person had typed it: Claude Code asks them first about a folder it has not worked in. */
+  cd(dir: string): Promise<void>
+  isFolder(path: string): Promise<boolean>
   opened(target: Target): Promise<void>
   notice(text: string | null): Promise<void>
   sleep(ms: number): Promise<void>
@@ -65,20 +68,26 @@ export async function plan(refText: unknown, d: SwapDeps): Promise<Outcome | Tar
   if (holder?.kind === 'background') return refused(`It is running in the background. Run: claude attach ${quote(holder.id || id)}`)
 
   const dir = typeof a.project_dir === 'string' && a.project_dir.startsWith('/') && plain(a.project_dir, 1000) === a.project_dir ? a.project_dir : ''
-  const command = dir === here.root ? '' : `${dir === '' ? '' : `cd ${quote(dir)} && `}claude --resume ${id}`
-  if (command !== '' && holder === null) return refused(`It belongs to another folder. Run: ${command}`)
-  return { holder, command, ref: ref.text, app, experiment: ref.kind === 'experiment' ? ref.id : '', sessionId: id, projectDir: dir, cloneUrl }
+  if (dir === '') return refused(`It belongs to another folder. Run: claude --resume ${id}`)
+  if (dir !== here.root && !(await d.isFolder(dir))) return refused(`Its folder ${quote(dir)} is not on this machine any more. ${elsewhere}`)
+  return { holder, ref: ref.text, app, experiment: ref.kind === 'experiment' ? ref.id : '', sessionId: id, projectDir: dir, cloneUrl }
 }
 
 /** Studio knows by these first words that the session is still open elsewhere, and then offers no command that would split it. */
 const OPEN = 'It is already open in another terminal'
 const MOVE = 'Move it here'
-const CLOSE = 'Close it there'
 
 const LIFETIME = 10 * 60_000
 
+type Request = { key: string; stop: boolean; isLoading: boolean
+  /** Where this terminal was before it was emptied to change folders. */
+  from: { sessionId: string; root: string } | null
+  /** The other terminal has let go of the conversation. */
+  isTaken: boolean
+}
+
 export class Swapper {
-  private current: { key: string; stop: boolean; isLoading: boolean } | null = null
+  private current: Request | null = null
 
   /** What Studio is told while a session is moved here. For an idle terminal it would offer the command that opens the session a second time. */
   moving: 'waiting' | 'busy' | null = null
@@ -100,19 +109,19 @@ export class Swapper {
       this.cancel()
       await this.deps.sleep(100)
     }
-    const me = { key, stop: false, isLoading: false }
+    const me: Request = { key, stop: false, isLoading: false, from: null, isTaken: false }
     this.current = me
     try {
-      return await this.run(refText, me)
-    } catch {
-      return refused('Something went wrong, so nothing was opened.')
+      const outcome = await this.run(refText, me).catch(() => refused('Something went wrong, so nothing was opened.'))
+      if (outcome.status === 'done' || me.from === null || await this.goBack(me.from)) return outcome
+      return { ...outcome, reason: `${outcome.reason} Your conversation is saved: /resume brings it back.` }
     } finally {
       if (this.current === me) this.current = null
       await this.deps.notice(null).catch(() => {})
     }
   }
 
-  private async run(refText: unknown, me: { stop: boolean; isLoading: boolean }): Promise<Outcome> {
+  private async run(refText: unknown, me: Request): Promise<Outcome> {
     const d = this.deps
     const until = (await d.now()) + LIFETIME
     const cancelled: Outcome = { status: 'cancelled', reason: 'Cancelled in the terminal.' }
@@ -133,6 +142,7 @@ export class Swapper {
       if (held !== null) {
         const moved = await this.move(held, name, me).finally(() => { this.moving = null })
         if (moved !== null) return moved
+        me.isTaken = true
         held = null
         continue
       }
@@ -146,6 +156,11 @@ export class Swapper {
       if (me.stop) return cancelled
       me.isLoading = true
       try {
+        if (!(await this.enter(target, me))) {
+          return me.isTaken
+            ? refused(`It is closed there, and you stayed in this folder. Run: cd ${quote(target.projectDir)} && claude --resume ${target.sessionId}`)
+            : { status: 'cancelled', reason: 'Nothing was moved.' }
+        }
         const r = await d.load(target.sessionId)
         if (r.id !== target.sessionId) return refused(`Claude Code did not open it${r.skip ? `: ${plain(r.skip, 200)}` : '.'}`)
       } catch (error) {
@@ -160,18 +175,42 @@ export class Swapper {
       return { status: 'done', reason: '' }
     }
   }
+  /**
+   * Has this terminal work in the session's folder; false when the person, or Claude Code, would not. `/cd` takes the
+   * conversation that is open along to the new folder, so it is left for an empty one first and stays where it was.
+   */
+  private async enter(target: Target, me: Request): Promise<boolean> {
+    const d = this.deps
+    const here = await d.here()
+    if (here.root === target.projectDir) return true
+    if ((await d.clear()).skip !== undefined) return false
+    me.from ??= { sessionId: here.sessionId, root: here.root }
+    // Claude Code may ask the person about the folder, and an idle terminal would be offered to Studio as not answering.
+    this.moving = 'waiting'
+    try { await d.cd(target.projectDir) } finally { this.moving = null }
+    return (await d.here()).root === target.projectDir
+  }
+
+  /** To the folder and the conversation that this terminal had; false when that did not work. */
+  private async goBack(from: { sessionId: string; root: string }): Promise<boolean> {
+    const d = this.deps
+    try {
+      if ((await d.here()).root !== from.root) await d.cd(from.root)
+      return (await d.load(from.sessionId)).id === from.sessionId
+    } catch { return false }
+  }
+
   /** The conversation is open in another terminal. Null when that one has let go of it and it can be opened here. */
   private async move(target: Target, name: string, me: { stop: boolean }): Promise<Outcome | null> {
     const d = this.deps
     const other = target.holder
     const where = `another terminal on this machine (${plain(other?.name, 60) || 'no name'}, process ${other?.pid})`
-    const yes = target.command === '' ? MOVE : CLOSE
+    const folder = (await d.here()).root === target.projectDir ? '' : ` This terminal then moves to its folder, ${target.projectDir}.`
     this.moving = 'waiting'
-    const answer = await d.ask(target.command === ''
-      ? `${name} is open in ${where}. Move it here? That terminal finishes its turn, saves its notes and starts an empty conversation. Background commands it started go on there.`
-      : `${name} is open in ${where}, and belongs to another folder than this one. Close it there? You then get the command that opens it.`,
-    [yes, 'Leave it there'])
-    if (answer !== yes) return { status: 'cancelled', reason: 'Nothing was moved.' }
+    const answer = await d.ask(
+      `${name} is open in ${where}. Move it here? That terminal finishes its turn, saves its notes and starts an empty conversation. Background commands it started go on there.${folder}`,
+      [MOVE, 'Leave it there'])
+    if (answer !== MOVE) return { status: 'cancelled', reason: 'Nothing was moved.' }
     this.moving = 'busy'
     await d.notice(`Waiting for the other terminal to let go of ${name}`)
     const taken = await d.take(target.sessionId, () => me.stop)
@@ -187,6 +226,6 @@ export class Swapper {
       if ((await d.now()) > until) return refused('The other terminal let go of it, but Claude Code still lists it as open. Try again.')
       await d.sleep(500)
     }
-    return target.command === '' ? null : refused(`It is closed there. Run: ${target.command}`)
+    return null
   }
 }
