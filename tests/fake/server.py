@@ -335,7 +335,7 @@ class Handler(BaseHTTPRequestHandler):
             code = job["run"].poll()
             tail = (ROOT / f"{a['process_id']}.log").read_text(errors="replace")[-a.get("tail_bytes", 0):]
             return {"processes": [{"process_id": a["process_id"], "state": "running" if code is None else "exited", **({} if code is None else {"exit_code": code}), "log_tail": tail}]}
-        env = {"HOME": str(home), "PATH": f"{ROOT}/bin:{os.environ['PATH']}", "LANG": "C.UTF-8"}
+        env = {"HOME": str(home), "PATH": f"{ROOT}/bin:{os.environ['PATH']}", "LANG": "C.UTF-8", "IS_SANDBOX": "1"}  # Claude Code refuses to skip permissions as root, which the CI is
         box["commands"].append({"command": a["command"], "user": a.get("user"), "env": a.get("env"), "cwd": a.get("cwd")})
         script = "chown() { :; }\n" + into(a["command"])
         if not a.get("background"):

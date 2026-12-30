@@ -434,9 +434,9 @@ def box_of():
     return k, S / "boxes" / k
 
 
-def send(term, words=""):
+def send(term, words="", down=0):
     term.say(f"/lumid:sessions send {words}".strip())
-    return term.choose("Move bravo to the cloud")
+    return term.choose("Move bravo to the cloud", down)
 
 
 def cloud(proj, b_id):
@@ -453,12 +453,12 @@ def cloud(proj, b_id):
     a.say(f"kilo was said here, {PLANTED[2]}"), a.shows("FAKE REPLY"), time.sleep(1.5)
     a.say("/lumid:sessions send ASKME to go on")
     want = [r"The whole conversation \([\d.]+ MB\)", r"CAREFUL: \d+ places? in it", r"branch fix/x, commit \w{8}.* 2 files not in a commit", r"CAREFUL: these 2 files look.*fixture.txt, untracked.txt",
-            r"1 note; 1 more that look", r"it asks before it changes files", r"Lumid's admins can read it"]
+            r"1 note; 1 more that look", r"it asks before it changes files or runs commands, as here", r"runs every command by itself, and nobody checks them", r"Lumid's admins can read it"]
     a.shows("Move bravo to the cloud"), a.shows("Send it", 5)
     flat = re.sub(r"[\s│]+", " ", a.screen())
     missing = [w for w in want if not re.search(w, flat)]
     check("it says what leaves the computer, and what looks like a key", not missing, f"{missing} {a.screen()}" if missing else "")
-    time.sleep(1), a.keys("Down"), time.sleep(0.3), a.keys("Enter")
+    time.sleep(1), a.keys("Down"), time.sleep(0.3), a.keys("Down"), time.sleep(0.3), a.keys("Enter")
     check("Cancel sends nothing", a.shows("Nothing was sent", 10) and not ctl("state")["boxes"] and "BRAVO answer" in a.screen())
 
     before = g("status", "--porcelain")
@@ -513,12 +513,25 @@ def cloud_again(proj, b_id):
     check("it names the permission mode of now", a.shows(r"it edits files by itself and asks before commands \(auto mode does not", 15), a.screen()[-1800:])
     a.choose("Move bravo to the cloud"), a.shows("bravo goes on in the cloud", 60)
     _, box = box_of()
-    check("and that is the mode there", json.loads((box / ".lumid-cloud/job.json").read_text())["mode"] == "acceptEdits")
+    check("and that is the mode there, not the one without questions", json.loads((box / ".lumid-cloud/job.json").read_text())["mode"] == "acceptEdits")
     (box / "top/untracked.txt").write_text("changed there, not committed\n")
     g("switch", "-qc", "side", d=box / "top"), g("commit", "-q", "--allow-empty", "-m", "on the side", d=box / "top"), g("switch", "-q", "fix/x", d=box / "top")
     a.say("/lumid:sessions bravo"), a.choose("Bring it back here")
     check("changes that were not committed there are not committed here, and its other branch is here too", a.shows("Its branch side is here as cloud/bravo-side", 40) and "changed there" in (proj / "untracked.txt").read_text()
           and "?? untracked.txt" in g("status", "--porcelain") and g("log", "-1", "--format=%s", "cloud/bravo-side") == "on the side" and g("log", "-1", "--format=%s") == "a", a.screen()[-1500:])
+
+    # Without asking: only when chosen, only there, only this time.
+    time.sleep(2), send(a, "ASKME and go on", down=1)
+    check("sent to run commands without asking, and it says so", a.shows("where Claude runs commands without asking", 10) and a.shows("bravo goes on in the cloud", 60), a.screen()[-1500:])
+    _, box = box_of()
+    ran = lambda: any('"tool_result"' in l and '"is_error":true' not in l for p in box.glob(".claude/projects/*/*.jsonl") for l in p.read_text().splitlines())
+    check("Claude there runs the command and finishes, with nobody asked", a.shows("bravo in the cloud has finished what it was told", 90) and ran(), a.screen()[-900:] + json.dumps(ctl("state")["cloud"]))
+    a.say("/lumid:sessions bravo"), a.choose("Bring it back here"), a.shows("bravo is back from the cloud", 40)
+    check("back here it has the permissions it had, also in its file", "bypassPermissions" not in next((S / "cfg/projects").glob(f"*/{b_id}.jsonl")).read_text() and not re.search("bypass permissions on", a.screen()), a.screen()[-600:])
+    (S / "cfg/settings.json").write_text(json.dumps({**json.loads((S / "cfg/settings.json").read_text()), "permissions": {"disableBypassPermissionsMode": "disable"}})), time.sleep(3)
+    a.say("/lumid:sessions send"), a.shows("Move bravo to the cloud")
+    check("not offered where the settings forbid it", a.shows("Send it", 5) and "and run commands without" not in a.screen(), a.screen()[-1500:])
+    a.keys("Down"), time.sleep(1), a.keys("Enter"), a.shows("Nothing was sent", 10)
 
     # Both sides change.
     time.sleep(2), send(a, "more of it")

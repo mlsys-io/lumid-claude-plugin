@@ -27,6 +27,7 @@ const MOST_BACK = 100_000_000
 const FOLDER = '/home/user/.lumid-cloud'
 const RUNNER = `python3 -I ${FOLDER}/cloud_runner.py`
 const SEND = 'Send it'
+const SKIP = 'Send it, and run commands without asking'
 const BRING = 'Bring it back'
 const NOTE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,120}\.md$/
 /** Folders of a machine that a repository cannot take the place of. */
@@ -47,7 +48,9 @@ export type Session = { id: string; name: string; claude_session_id: string; san
 /** What this machine remembers of a session it sent. */
 export type Sent = {
   id: string; sandbox: string; name: string; binding: Binding; conversation: string; file: string; size: number; sha: string
-  top: string; root: string; branch: string; head: string; sent: string; memoryDir: string; memory: Record<string, string>; mode: string
+  top: string; root: string; branch: string; head: string; sent: string; memoryDir: string; memory: Record<string, string>
+  /** The permission mode it has here, and gets back here, whatever it was in the cloud. */
+  mode: string
 }
 /** What is to be ended although nobody waits for it: tried until Lumid says it is gone. */
 type Bin = { id: string; sandbox: string; after: number }
@@ -56,7 +59,7 @@ type Back = {
   state: { state?: string; needs?: string; why?: string }
 }
 type Snapshot = Pick<Sent, 'top' | 'branch' | 'head' | 'sent'> & { common: string; loose: number; risky: string[] }
-type Parcel = Pick<Sent, 'conversation' | 'file' | 'root' | 'memoryDir' | 'mode'> & Snapshot & { binding: Binding; notes: Map<string, string>; model: string; say: string }
+type Parcel = Pick<Sent, 'conversation' | 'file' | 'root' | 'memoryDir' | 'mode'> & Snapshot & { binding: Binding; notes: Map<string, string>; model: string; say: string; skips: boolean }
 
 export type CloudDeps = {
   host: Host
@@ -294,6 +297,7 @@ export class Cloud {
     const { notes, kept } = await this.memory(memoryDir)
     const say = words === '' ? 'Continue with the next steps.' : words
 
+    const canSkip = facts.canSkip && mode !== 'bypassPermissions'
     const answer = await d.ask([
       `Move ${binding.experiment} to the cloud? Claude goes on there for up to ${HOURS} hours, also while this computer is off, and starts with: "${plain(say, 200)}"`,
       'These leave this computer:',
@@ -303,14 +307,16 @@ export class Cloud {
       `  Claude's memory of this project: ${count(notes.size, 'note', 'notes')}${kept > 0 ? `; ${kept} more that look like holding a key stay here` : ''}.`,
       'Your logins, settings, MCP servers and background commands stay here. Claude there cannot push to GitHub.',
       `Permissions there: ${MODE_WORDS[mode]}${facts.mode === 'auto' ? ' (auto mode does not work there)' : MODES[facts.mode] === undefined ? '' : ', as here'}. When it has a question, it waits for you.`,
+      ...(canSkip ? [`  With "${SKIP}", Claude there changes files and runs every command by itself, and nobody checks them first. It has your code, this conversation and the internet, but none of your logins. That counts for this time only.`] : []),
       'Lumid keeps a record of what runs there and of what Claude is asked and answers, for 30 days unless you changed that. You and Lumid\'s admins can read it.',
       `It uses your Lumid credit for the sandbox, and your Claude use on Lumid.${facts.isKnown ? '' : ' Claude Code cannot tell whether your organization has data rules, so make sure that you may send this.'}`,
-    ].join('\n'), [SEND, 'Cancel'])
-    if (answer !== SEND) return 'Nothing was sent.'
-    const parcel: Parcel = { ...snap, conversation, file, root, memoryDir, mode, model, binding, notes, say }
+    ].join('\n'), canSkip ? [SEND, SKIP, 'Cancel'] : [SEND, 'Cancel'])
+    const skips = canSkip && answer === SKIP
+    if (answer !== SEND && !skips) return 'Nothing was sent.'
+    const parcel: Parcel = { ...snap, conversation, file, root, memoryDir, mode, model, binding, notes, say, skips }
     this.current = { stop: false, isStarting: false }
     host.clock.after(200, () => void this.transfer(parcel)) // this command must end before the conversation can be left
-    return `Sending ${binding.experiment} to the cloud. Leave this computer on until it says that it arrived.`
+    return `Sending ${binding.experiment} to the cloud${skips ? ', where Claude runs commands without asking' : ''}. Leave this computer on until it says that it arrived.`
   }
 
   private async transfer(p: Parcel): Promise<void> {
@@ -423,7 +429,7 @@ export class Cloud {
     const { binding } = p
     const job = {
       top: p.top, root: p.root, project: projectKey(p.root), memory: projectKey(p.top), conversation: p.conversation, branch: p.branch, head: p.head, sent: p.sent,
-      size: talk.size, sha256: talk.sha, mode: p.mode, model: p.model, say: p.say, lumid: d.api().base, claude: `${d.api().base}/claude`,
+      size: talk.size, sha256: talk.sha, mode: p.skips ? 'bypassPermissions' : p.mode, model: p.model, say: p.say, lumid: d.api().base, claude: `${d.api().base}/claude`,
     }
     const put = (more: object) => boxes.write(box, `${FOLDER}/job.json`, JSON.stringify({ ...job, ...more }), { mode: '0600' })
     await put({ id: '', ends: 0 })

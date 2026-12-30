@@ -37,8 +37,8 @@ export type Host = {
     root(): Promise<string>
     state(): Promise<'idle' | 'busy' | 'waiting'>
     transcriptPath(): Promise<string>
-    /** Whether it runs on another machine, and an organization's data rules; `isKnown` is false when Claude Code cannot tell them. `mode` is the permission mode now. */
-    facts(): Promise<{ isRemote: boolean; rules: readonly string[]; isKnown: boolean; mode: string }>
+    /** Whether it runs on another machine, and an organization's data rules; `isKnown` is false when Claude Code cannot tell them. `mode` is the permission mode now. `canSkip`: no setting forbids working without permission questions. */
+    facts(): Promise<{ isRemote: boolean; rules: readonly string[]; isKnown: boolean; mode: string; canSkip: boolean }>
     messages(args: { last: number } | { id: string }): Promise<readonly { role: string; text: string; toolUses: readonly { tool: string; input: Record<string, unknown> }[] }[] | null>
     redact(text: string): Promise<string>
     /** Leaves the conversation, which stays saved, for an empty one. */

@@ -55,7 +55,9 @@ export const register: Register = (on, options) => {
         transcriptPath: async () => (await $.session.info()).transcriptPath,
         facts: async () => {
           const i = await $.session.info()
-          return { isRemote: i.isWorkspaceRemote === true, rules: i.dataRules ?? [], isKnown: i.dataRules !== undefined, mode: (await $.state.get({ plugin: 'engine', key: 'mode' })).value ?? '' }
+          // An organization can forbid it, and that must hold in the cloud too, where its settings are not. Not known counts as forbidden.
+          const canSkip = await $.settings.read({ key: 'permissions' }).then(p => (p as { disableBypassPermissionsMode?: unknown } | undefined)?.disableBypassPermissionsMode !== 'disable', () => false)
+          return { isRemote: i.isWorkspaceRemote === true, rules: i.dataRules ?? [], isKnown: i.dataRules !== undefined, mode: (await $.state.get({ plugin: 'engine', key: 'mode' })).value ?? '', canSkip }
         },
         messages: async args => {
           const rows = await $.session.messages(args)
