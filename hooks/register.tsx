@@ -67,6 +67,18 @@ export const register: Register = (on, options) => {
         clear: () => $.session.load({ messages: [] }),
         load: id => $.session.load({ id }),
       },
+      updates: {
+        settings: source => (source === undefined ? $.settings.read() : $.settings.read({ source })),
+        file: async () => {
+          const dir = (await $.env.get('CLAUDE_CONFIG_DIR')) || `${(await $.env.get('HOME')) ?? ''}/.claude`
+          return dir.startsWith('/') && dir !== '/.claude' ? `${dir}/settings.json` : ''
+        },
+        isAllowed: async () => {
+          const isSet = (v: string | undefined) => v !== undefined && !['', '0', 'false', 'no', 'off'].includes(v.toLowerCase())
+          if (isSet(await $.env.get('FORCE_AUTOUPDATE_PLUGINS'))) return true
+          return !isSet(await $.env.get('DISABLE_UPDATES')) && !isSet(await $.env.get('DISABLE_AUTOUPDATER')) && !isSet(await $.env.get('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'))
+        },
+      },
       complete: request => $.model.complete(request),
       slash: async (command, args) => { await $.command.run({ command, args }) },
       ask: (question, options) => $.ui.ask(question, { options, header: 'Lumid' }),

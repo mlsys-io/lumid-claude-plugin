@@ -45,6 +45,15 @@ export type Host = {
     clear(): Promise<{ id?: string | undefined; skip?: string | undefined }>
     load(id: string): Promise<{ id?: string | undefined; skip?: string | undefined }>
   }
+  /** What decides whether Claude Code updates this plugin by itself. */
+  updates: {
+    /** One source's settings, or all of them together. */
+    settings(source?: 'user'): Promise<unknown>
+    /** The person's own settings file. */
+    file(): Promise<string>
+    /** False when this computer has updates switched off altogether. */
+    isAllowed(): Promise<boolean>
+  }
   complete: $['model']['complete']
   /** Runs a slash command once the session is idle, as if the person had typed it. */
   slash(command: string, args: string): Promise<void>

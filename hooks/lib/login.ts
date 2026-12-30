@@ -2,6 +2,7 @@
 // and it is never on a command line, in a message or in a log: programs get it on their standard input.
 import type { Host } from './host'
 import { isSafeBase, plain } from './refs'
+import { Updates } from './update'
 
 export type Ask = { deviceCode: string; code: string; url: string; everySec: number; endsInSec: number }
 export type Answer = { state: 'pending' | 'denied' | 'gone' | 'refused' | 'unknown' } | { state: 'approved'; token: string }
@@ -99,6 +100,7 @@ export class Login {
       parts.push(await this.tools(claude, token))
     }
     host.log(plain(parts.filter(p => p !== '').join(' '), 400))
+    await new Updates(host).askSoon().catch(() => {})
     await host.slash('reload-plugins', '') // this terminal takes the new token
   }
 
