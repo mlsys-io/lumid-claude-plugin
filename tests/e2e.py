@@ -394,7 +394,14 @@ def move_busy(proj, other, b_id):
     check("and it does not move later either", (a.terminal() or {}).get("claude_session_id") == b_id)
 
     a.say("SLOW again"), time.sleep(2)
-    b.say("/lumid:sessions bravo"), b.choose("Move it here")
+    rid, _ = swap(b, "experiment:workspace/bravo")
+    me = b.terminal()["terminal_id"]
+    reports = lambda state: bool(wait(lambda: ctl("state")["terminals"][me]["state"] == state, 12))
+    b.shows("Move it here")
+    check("asked from Studio: it is told that the terminal waits for the person", reports("waiting"))
+    b.choose("Move it here")
+    # The other one is busy until its turn ends, and this one must not look idle for that time.
+    check("and then that it is under way", reports("busy") or bool(answer(rid, 1)))
     check("mid-turn: it waits for the end, then moves", b.shows("SLOW again", 40) and a.shows("bravo moved to another terminal", 10) and len(holders()) == 1, b.screen()[-900:])
 
     c = Term("c", other)

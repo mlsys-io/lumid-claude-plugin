@@ -122,6 +122,19 @@ test('open in another terminal: asks, has it let go, then opens it here', async 
   expect(folder.log).not.toContain('load')
 })
 
+test('Studio is told that a move needs the person, then that it is under way', async () => {
+  const seen: unknown[] = []
+  const { w, swap } = setup(x => {
+    x.running = async () => (seen.length > 1 ? [] : [{ sessionId: THERE, kind: 'interactive', id: '', name: '', pid: 7 }])
+    x.ask = async (_q, options) => { seen.push(swap.moving); return options[0] ?? '' }
+    x.take = async () => { seen.push(swap.moving); return 'free' }
+  })
+  expect((await swap.open('r', REF)).status).toBe('done')
+  expect(seen).toEqual(['waiting', 'busy'])
+  expect(swap.moving).toBe(null)
+  expect(w.log).toContain('load')
+})
+
 test('open in another terminal that does not let go: nothing opens', async () => {
   const row = async () => [{ sessionId: THERE, kind: 'interactive', id: '', name: 'proj-07', pid: 7 }]
   for (const [taken, words] of [['silent', 'did not answer'], ['kept', 'kept it'], ['busy', 'stayed busy'], ['stopped', 'Cancelled'], ['free', 'still lists it']] as const) {

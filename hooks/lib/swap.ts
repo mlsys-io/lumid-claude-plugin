@@ -80,6 +80,9 @@ const LIFETIME = 10 * 60_000
 export class Swapper {
   private current: { key: string; stop: boolean; isLoading: boolean } | null = null
 
+  /** What Studio is told while a session is moved here. For an idle terminal it would offer the command that opens the session a second time. */
+  moving: 'waiting' | 'busy' | null = null
+
   constructor(readonly deps: SwapDeps) {}
 
   get isPending(): boolean { return this.current !== null }
@@ -128,7 +131,7 @@ export class Swapper {
         await d.sleep(500)
       }
       if (held !== null) {
-        const moved = await this.move(held, name, me)
+        const moved = await this.move(held, name, me).finally(() => { this.moving = null })
         if (moved !== null) return moved
         held = null
         continue
@@ -163,11 +166,13 @@ export class Swapper {
     const other = target.holder
     const where = `another terminal on this machine (${plain(other?.name, 60) || 'no name'}, process ${other?.pid})`
     const yes = target.command === '' ? MOVE : CLOSE
+    this.moving = 'waiting'
     const answer = await d.ask(target.command === ''
       ? `${name} is open in ${where}. Move it here? That terminal finishes its turn, saves its notes and starts an empty conversation. Background commands it started go on there.`
       : `${name} is open in ${where}, and belongs to another folder than this one. Close it there? You then get the command that opens it.`,
     [yes, 'Leave it there'])
     if (answer !== yes) return { status: 'cancelled', reason: 'Nothing was moved.' }
+    this.moving = 'busy'
     await d.notice(`Waiting for the other terminal to let go of ${name}`)
     const taken = await d.take(target.sessionId, () => me.stop)
     if (taken === 'stopped') return { status: 'cancelled', reason: 'Cancelled in the terminal.' }

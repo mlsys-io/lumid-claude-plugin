@@ -347,7 +347,7 @@ export class Runtime {
       project_dir: this.binding !== null && this.root.length <= 1024 ? this.root : '',
       claude_session_id: this.sessionId,
       ref: this.binding?.ref ?? '',
-      state: this.state,
+      state: this.swapper.moving ?? this.state,
       plugin_version: this.version,
       work: this.work(),
     }
