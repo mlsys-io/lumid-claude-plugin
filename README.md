@@ -130,6 +130,7 @@ session: it can use Claude through Lumid and nothing else, and ends with the ses
 Lumid keeps a record of what runs in the sandbox and of what Claude is asked and answers there, for 30 days unless you changed that. You and Lumid's admins can read it.
 
 - **Permissions** are as they were here, but auto mode does not work there: Claude then edits files by itself and asks before commands. Nobody answers for you: when Claude has a question, the session waits until you bring it back.
+- **Or without asking:** the question also offers `Send it, and run commands without asking`. Then Claude there changes files and runs every command by itself, so it can finish while you are away, and nobody checks the commands first. It has your code, the conversation and the internet, but none of your logins. It is never chosen for you, counts for that one time, and the session has its usual permissions again when it is back. It is not offered where your organization's settings forbid it.
 - **Time:** at most 8 hours. Claude ends two minutes before that, and the sandbox then sleeps for a week with everything in it. When Claude is done or waits and
   this computer is on, the terminal says so and the sandbox goes to sleep at once. Otherwise it runs, and costs, until the 8 hours are over.
 - **One at a time.** Bring one back before you send the next.
