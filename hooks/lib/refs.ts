@@ -37,6 +37,20 @@ export function plain(v: unknown, max = 200): string {
   return v.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/g, ' ').trim().slice(0, max)
 }
 
+/** The last name set with /rename in a piece (base64) of a conversation's file; '' when there is none. Names Claude Code made up are not in
+ *  such records. */
+export function lastTitle(base64: string, sessionId: string): string {
+  const text = new TextDecoder().decode(Uint8Array.from(atob(base64), c => c.charCodeAt(0)))
+  for (const line of text.split('\n').reverse()) {
+    if (!line.startsWith('{"type":"custom-title"')) continue
+    try {
+      const row = JSON.parse(line) as { customTitle?: unknown; sessionId?: unknown }
+      if (row.sessionId === sessionId) return plain(row.customTitle)
+    } catch { /* cut off */ }
+  }
+  return ''
+}
+
 /** One word for a POSIX shell, for commands we PRINT. Nothing here is ever run. */
 export function quote(word: string): string {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`

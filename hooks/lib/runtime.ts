@@ -8,7 +8,7 @@ import type { PrInfo } from './github'
 import type { Host } from './host'
 import type { Notes, Row } from './notes'
 import { parseNotes, parseReply, renderBody, SCHEMA, SECTIONS, SYSTEM, transcript } from './notes'
-import { isCloneUrl, isSafeBase, isSlug, parseRef, plain, quote, slugify } from './refs'
+import { isCloneUrl, isSafeBase, isSlug, lastTitle, parseRef, plain, quote, slugify } from './refs'
 import { Runs } from './runs'
 import { Sandboxes } from './sandbox'
 import { assertClean, clean, MASK, SecretError } from './secrets'
@@ -17,6 +17,8 @@ import { Swapper } from './swap'
 
 const SAVE_EVERY = 10 * 60_000
 const HOUSEKEEPING = 15_000
+const TITLE_TAIL = 512 * 1024
+const NEW_TOKEN = 'Make a new one with the Claude Code button in Lumid Studio, then enter it under /plugin > lumid.'
 
 export type Settings = { token: string; app: string; lumidUrl: string; xpUrl: string }
 
@@ -44,7 +46,8 @@ export class Runtime {
   runs: Runs | null = null
 
   private failures = 0
-  private isRejected = false
+  /** Why Lumid turned the token down, in words for the person; '' while it is accepted. */
+  private rejected = ''
   /** Requests seen: null while one is being answered, then its answer, since Lumid may hand the same one out again. */
   private requests = new Map<string, Outcome | null>()
   private rows: readonly Row[] = []
@@ -90,7 +93,7 @@ export class Runtime {
 
   /** Why Lumid is off, or null when it can work. */
   get problem(): string | null {
-    if (this.settings.token === '') return 'No Lumid token is set. Run /plugin, choose lumid, and enter the token from the Claude Code button in Lumid Studio.'
+    if (this.settings.token === '') return `No Lumid token is set. ${NEW_TOKEN}`
     if (!isSafeBase(this.settings.lumidUrl) || !isSafeBase(this.settings.xpUrl)) return 'The Lumid address in the plugin settings must start with https://.'
     if (!isSlug(this.settings.app)) return 'The Workspace app in the plugin settings is not a valid app name.'
     return null
@@ -152,7 +155,34 @@ export class Runtime {
     this.binding = ((await this.host.store.get(`bind:${id}`)) as Binding | undefined) ?? null
     if (this.runs !== null) { this.runs.previewAt = 0; await this.runs.load().catch(() => {}) }
     await this.draw()
-    if (this.binding !== null) void this.save(false)
+    if (this.binding !== null) { void this.save(false); void this.nameIt().catch(() => {}) }
+  }
+
+  /** Claude Code then shows the Lumid session's name where it shows its own. Once for each conversation, and never over a name that the
+   *  person gave with /rename. Claude Code's list of open sessions cannot tell: after a switch it keeps the name of the one before. */
+  private async nameIt(): Promise<void> {
+    const { sessionId, binding } = this
+    if (binding === null) return
+    const key = `named:${sessionId}`
+    const last = (await this.host.store.get(key)) as string | undefined
+    const given = await this.givenName(sessionId)
+    if (sessionId !== this.sessionId) return
+    if (given !== '') this.name = given
+    if (last === binding.experiment) return
+    await this.host.store.set(key, binding.experiment)
+    if (given !== '' && given !== last) return
+    await this.host.slash('rename', binding.experiment)
+    if (sessionId === this.sessionId) this.name = binding.experiment
+  }
+
+  /** The name set with /rename, from the end of the conversation's own file, where Claude Code repeats it; '' when there is none. */
+  private async givenName(sessionId: string): Promise<string> {
+    const { fs, session } = this.host
+    const file = (await session.transcriptPath()).replace(/[^/]+$/, `${sessionId}.jsonl`)
+    if (!(await fs.exists(file))) return '' // nothing said yet
+    const { size } = await fs.stat(file)
+    const from = Math.max(0, size - TITLE_TAIL)
+    return lastTitle(await fs.readBytes(file, from, size - from), sessionId)
   }
 
   async bind(sessionId: string, binding: Binding): Promise<void> {
@@ -249,12 +279,12 @@ export class Runtime {
       const answer = (await this.need().call('POST', '/me/terminals/heartbeat', beat)) as { next_poll_sec?: unknown; request?: unknown }
       asked = answer.next_poll_sec
       this.failures = 0
-      this.isRejected = false
+      this.rejected = ''
       this.onRequest(answer.request)
     } catch (error) {
       const status = error instanceof ApiError ? error.status : 0
       this.failures = Math.max(this.failures + 1, weight(status))
-      this.isRejected = status === 401 || status === 403
+      this.rejected = status === 401 ? 'the token is not valid any more' : status === 403 ? 'this token may not use the Lumid tools' : ''
     }
     await this.draw().catch(() => {})
     this.pollIn(nextDelay(this.failures, asked))
@@ -462,7 +492,7 @@ export class Runtime {
 
   private async draw(): Promise<void> {
     const parts: string[] = []
-    if (this.isRejected) parts.push('the token was not accepted')
+    if (this.rejected !== '') parts.push(`${this.rejected}. ${NEW_TOKEN}`)
     if (this.binding !== null) {
       parts.push(this.binding.experiment)
       const repo = this.repos.find(r => this.root === r.dir || this.root.startsWith(`${r.dir}/`)) ?? this.repos.at(-1)
@@ -496,8 +526,8 @@ export class Runtime {
   private explain(error: unknown): string {
     if (error instanceof ApiError) {
       if (error.status === 0 || error.status >= 500) return 'Lumid did not answer. Nothing was changed. Your session goes on as usual.'
-      if (error.status === 401) return 'Lumid did not accept the token. Create a new one from the Claude Code button in Lumid Studio.'
-      if (error.status === 403) return `You do not own the app "${this.settings.app}", or the token lacks the mcp scope.`
+      if (error.status === 401) return `The Lumid token is not valid any more. ${NEW_TOKEN}`
+      if (error.status === 403) return `You do not own the app "${this.settings.app}", or this token may not use the Lumid tools. ${NEW_TOKEN}`
       if (error.status === 404) return `Lumid does not know the app "${this.settings.app}". Install Workspace first, or set the app name in the plugin settings.`
       return error.message
     }
@@ -618,14 +648,26 @@ export class Runtime {
       this.lastSummary = 0 // a first summary at the next chance
       this.prsDue = 0
       void this.save(false)
+      void this.nameIt().catch(() => {})
       await this.draw()
       return `Created ${id}. This terminal now works on it.`
     }
-    const made = await host.process.run(['git', '-C', repo?.dir ?? '', 'worktree', 'add', '-b', id, `${repo?.dir}-wt-${id}`], { cwd: '/', timeoutMs: 120_000 }).catch(() => null)
+    const dir = `${repo?.dir}-wt-${id}`
+    const made = await host.process.run(['git', '-C', repo?.dir ?? '', 'worktree', 'add', '-b', id, dir], { cwd: '/', timeoutMs: 120_000 }).catch(() => null)
     if (made === null || made.exitCode !== 0) return `Created ${id}, but git could not make the worktree. ${plain(made?.stderr, 300)}`
+    if (this.binding === null) {
+      // Nothing to paste: this conversation takes the session on and moves into its folder.
+      await this.bind(this.sessionId, binding)
+      this.sessionId = ''
+      host.clock.after(200, () => void (async () => {
+        await host.slash('cd', dir)
+        await this.adopt()
+      })().catch(() => host.log(`Could not move there by itself. Type: /cd ${dir}`)))
+      return `Created ${id}. This terminal moves to ${dir}.`
+    }
     const next = crypto.randomUUID()
     await this.bind(next, binding)
-    return `Created ${id}. Start it with:\ncd ${quote(`${repo?.dir}-wt-${id}`)} && claude --session-id ${next}`
+    return `Created ${id}. Start it with:\ncd ${quote(dir)} && claude --session-id ${next}`
   }
 
   private async done(): Promise<string> {

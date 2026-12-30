@@ -60,6 +60,7 @@ export const register: Register = (on, options) => {
         load: id => $.session.load({ id }),
       },
       complete: request => $.model.complete(request),
+      slash: async (command, args) => { await $.command.run({ command, args }) },
       ask: (question, options) => $.ui.ask(question, { options, header: 'Lumid' }),
       log: (text, to) => $.ui.log(text, to === undefined ? undefined : { to }),
     }

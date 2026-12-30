@@ -34,11 +34,13 @@ Claude Code keeps it in its secure storage, not in `settings.json`.
 | Command | What it does |
 |---|---|
 | `/lumid:sessions` | Lists your sessions. Add a number or name to switch to one |
-| `/lumid:new <title> [--area <area>]` | Creates a session, after asking. With its own git worktree, or for this terminal |
+| `/lumid:new <title> [--area <area>]` | Creates a session, after asking. With its own git worktree, which this terminal then moves to, or for this terminal as it is |
 | `/lumid:done` | Merges the notes to `main` and marks the session as concluded, after asking. Your code stays as it is |
 | `/lumid:report <text>` | Shows you exactly what will be sent, then sends it to Lumid as a problem report |
 | `/lumid:check` | Sends the files of your last commit to Lumid sandboxes, runs your checks there side by side, and shows which passed. `result` shows the last result to Claude too, `stop` ends it |
 | `/lumid:preview` | Runs your last commit in a sandbox and gives you a private link to it. `stop` ends it |
+
+The conversation takes the name of its Lumid session, so Claude Code shows that name at the prompt and in its own lists. A name you set yourself with `/rename` stays.
 
 The line above the prompt shows the session, its branch, its pull requests with the state of their checks and the time that was read, and "needs you".
 

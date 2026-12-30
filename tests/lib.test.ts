@@ -4,7 +4,7 @@ import { nextDelay, weight } from '../hooks/lib/api'
 import { cleanRemote } from '../hooks/lib/git'
 import { githubRepo, summarize } from '../hooks/lib/github'
 import { emptyNotes, fit, mergeNotes, parseNotes, parseReply, renderNotes, transcript } from '../hooks/lib/notes'
-import { isCloneUrl, isSafeBase, parseRef, plain, quote, slugify } from '../hooks/lib/refs'
+import { isCloneUrl, isSafeBase, lastTitle, parseRef, plain, quote, slugify } from '../hooks/lib/refs'
 import { assertClean, clean, find, mask, MASK } from '../hooks/lib/secrets'
 
 const same = async (t: string) => t
@@ -102,6 +102,15 @@ describe('references', () => {
     expect(quote("/a b/it's")).toBe(`'/a b/it'\\''s'`)
     expect(plain('a\u001b[31mb\nc')).toBe('a [31mb c')
     expect(slugify('Fix: the MCP memory!')).toBe('fix-the-mcp-memory')
+  })
+  test('the name a person gave a conversation', () => {
+    const b64 = (...rows: unknown[]) => btoa(String.fromCharCode(...new TextEncoder().encode(rows.map(r => (typeof r === 'string' ? r : JSON.stringify(r))).join('\n'))))
+    const named = (customTitle: string, sessionId = 's') => ({ type: 'custom-title', customTitle, sessionId })
+    expect(lastTitle(b64({ type: 'user', text: 'hi' }), 's')).toBe('')
+    expect(lastTitle(b64({ type: 'agent-name', agentName: 'made-up', sessionId: 's' }), 's')).toBe('')
+    expect(lastTitle(b64(named('one'), named('zwei \u00fc'), { type: 'user' }), 's')).toBe('zwei \u00fc')
+    expect(lastTitle(b64(named('mine'), named('other', 't'), '{"type":"custom-title","cust'), 's')).toBe('mine')
+    expect(lastTitle(b64({ type: 'user', text: JSON.stringify(named('quoted')) }), 's')).toBe('')
   })
   test('remotes lose their login', () => {
     expect(cleanRemote('https://user:pw@github.com/a/b.git')).toBe('https://github.com/a/b.git')
