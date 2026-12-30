@@ -1,6 +1,6 @@
 """End to end: the real Claude Code in tmux, with a throwaway home, config, token and fake servers. Nothing real is touched.
 
-    python3 -I tests/e2e.py [--keep]
+    python3 -I tests/e2e.py [--later | --login] [--keep]
 """
 
 import json
@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
@@ -17,7 +18,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 S = Path(tempfile.mkdtemp(prefix="lumid-e2e-"))
-PORT = 18931
+PORT = 18941 if "--login" in sys.argv else 18931
 BASE = f"http://127.0.0.1:{PORT}"
 TOKEN = "lm_" + "pat_live_" + "FakeForTests0123456789"
 PLANTED = ["gh" + "p_" + "FaKe1234567890abcdefGHIJKLmnop", "hunter2-" + "planted", "bk_" + "live_" + "Fake99887766"]
@@ -165,9 +166,11 @@ def main():
         wait(lambda: ctl("state"), 10)
         plugin = S / "plugin"
         shutil.copytree(HERE.parent, plugin, ignore=shutil.ignore_patterns(".git", "types-cache", "__pycache__"))
-        out = sh(CLAUDE, "plugin", "install", "lumid", "--marketplace", plugin, "--config", f"token={TOKEN}", "--config", f"lumid_url={BASE}", "--config", f"xp_url={BASE}", "-y")
+        out = sh(CLAUDE, "plugin", "install", "lumid", "--marketplace", plugin, *([] if "--login" in sys.argv else ["--config", f"token={TOKEN}"]), "--config", f"lumid_url={BASE}", "--config", f"xp_url={BASE}", "-y")
         print(out.strip())
         check("token is not in settings.json", TOKEN not in (S / "cfg/settings.json").read_text())
+        if "--login" in sys.argv:
+            return login(proj)
         sh(CLAUDE, "mcp", "add", "--scope", "user", "lumid", "--", sys.executable, "-I", HERE / "fake/mcp.py")
         run(proj, other)
     finally:
@@ -326,6 +329,65 @@ def run(proj, other):
 
     later(proj)
     secrets()
+
+
+def login(proj):
+    """A computer with no token at all: /lumid:login, refused once and then approved."""
+    seen, stop = [], threading.Event()
+    def watch():  # what any other program on the machine can read
+        while not stop.is_set():
+            for p in Path("/proc").glob("[0-9]*/cmdline"):
+                try:
+                    if TOKEN.encode() in (line := p.read_bytes()) and b"fake/server.py" not in line:
+                        seen.append(line[:80])
+                except OSError:
+                    pass
+            time.sleep(0.02)
+    threading.Thread(target=watch, daemon=True).start()
+    a = Term("a", proj)
+    a.say("/lumid:sessions")
+    check("without a token: it says to type /lumid:login", a.shows("not signed in to Lumid. Type /lumid:login", 15))
+    time.sleep(2)
+    check("nothing was sent before that", not (S / "received.log").exists())
+    a.say("/lumid:login"), a.choose("Not now", down=2)
+    check("Not now changes nothing", a.shows("Nothing was changed", 10) and not ctl("state")["logins"])
+
+    a.say("/lumid:login"), a.choose("Sign in, and set up git")
+    check("it shows the page and the code", a.shows("connect/claude-code.code=BCDF-GHJK", 10) and a.shows("must show the code BCDF-GHJK", 5), a.screen()[-900:])
+    check("the page can name this computer", ctl("state")["logins"][0]["machine"] == sh("uname", "-n").strip()[:60])
+    ctl("login", code="BCDF-GHJK", state="denied")
+    check("refused: it says so", a.shows("You refused this sign-in", 15))
+    settings = S / "cfg/settings.json"
+    before = settings.read_text()
+
+    a.say("/lumid:login"), a.choose("Sign in, and set up git")
+    a.shows("must show the code BCDF-GHJL", 10)
+    ctl("mode", down=True), time.sleep(3), ctl("mode", down=False)
+    ctl("login", code="BCDF-GHJL", state="approved")
+    check("approved, after Lumid was away for a moment: signed in", a.shows("Signed in to Lumid", 40), a.screen()[-900:])
+    on = wait(lambda: list(ctl("state")["terminals"].values()), 40)
+    check("this same terminal is connected, with nothing typed", bool(on), a.screen()[-900:])
+    a.say("/lumid:sessions")
+    check("the commands work", a.shows("No sessions yet|Switch with", 20), a.screen()[-900:])
+    b = Term("b", proj)
+    check("the next Claude Code is connected too", bool(wait(lambda: len(ctl("state")["terminals"]) == 2, 40)))
+
+    got = subprocess.run(["git", "credential", "fill"], input=f"protocol=http\nhost=127.0.0.1:{PORT}\n\n", env=ENV | {"GIT_TERMINAL_PROMPT": "0"}, capture_output=True, text=True).stdout
+    check("git has the login, for this address only", f"password={TOKEN}" in got and "credential.http://127.0.0.1" in sh("git", "config", "--global", "--list") and "credential.helper=" not in sh("git", "config", "--global", "--list"))
+    mcp = json.loads((S / "cfg/.claude.json").read_text()).get("mcpServers", {}).get("lumid", {})
+    check("Claude Code has the Lumid tools", mcp.get("url") == f"{BASE}/mcp/" and mcp.get("headers", {}).get("Authorization") == f"Bearer {TOKEN}", str(mcp.get("url")))
+    check("and they are connected, in this same terminal", bool(wait(lambda: re.search(r'MCP server ."?lumid.*(onnected|established)', (S / "debug-a.log").read_text()), 10)), next((l[:300] for l in (S / "debug-a.log").read_text().split("\n") if 'server \\"lumid' in l), ""))
+    check("the token is not in settings.json", TOKEN not in settings.read_text() and TOKEN not in before)
+    a.say("/lumid:login")
+    check("signing in again is said to replace the token", a.shows("signing in again replaces it", 10))
+    a.keys("Escape")
+    stop.set()
+    check("the token was on no command line", not seen, str(seen[:2]))
+    check("the token was on no screen", TOKEN not in subprocess.run([*TMUX, "capture-pane", "-pJS", "-", "-t", "a"], capture_output=True, text=True).stdout)
+    logs = "".join(p.read_text(errors="replace") for p in S.glob("debug-*.log"))
+    check("the token is in no debug log", len(logs) > 1000 and TOKEN not in logs)
+    skipped = [l[:300] for l in logs.split("\n") if "lumid" in l and re.search(r"hook skipped|failed|refused|not loaded", l) and "$.ui.log" not in l]
+    check("no hook of ours failed", not skipped, "; ".join(skipped[:4]))
 
 
 def live():

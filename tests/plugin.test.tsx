@@ -44,7 +44,7 @@ test('without a token nothing is sent and nothing is drawn', async ($, on) => {
   await start($)
   await clock.advance(120_000)
   expect(calls).toHaveLength(0)
-  expect((await $.command.run({ command: 'lumid:sessions', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })).text).toContain('No Lumid token is set')
+  expect((await $.command.run({ command: 'lumid:sessions', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })).text).toContain('Type /lumid:login')
 })
 
 test('the heartbeat has the shape of the contract and follows next_poll_sec', { options: { token: TOKEN } }, async ($, on) => {

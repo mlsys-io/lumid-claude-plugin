@@ -29,6 +29,7 @@ MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forge
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = r"[a-z0-9][a-z0-9_-]{0,62}"
 STATES = {"idle", "busy", "waiting"}
+LOGINS = {}  # device code -> what is asked
 HEARTBEAT = {"terminal_id", "name", "machine", "project_dir", "claude_session_id", "ref", "state", "plugin_version", "work"}
 
 
@@ -117,10 +118,20 @@ class Handler(BaseHTTPRequestHandler):
             f.write(f"{time.time():.2f} {self.command} {self.path} {body.decode(errors='replace')}\n")
         if m := re.fullmatch(r"/_box/(\d+)-(\w+)/", u.path):  # a sandbox's port, as anybody on the internet sees it
             return self.answer(403, b"This preview is private", "text/html") if m[1] == "47000" and BOXES[m[2]]["state"] == "running" else self.answer(502, {"message": "port is not open"})
+        if u.path.startswith("/api/v1/claude-code/login/"):
+            return self.login(u.path.rsplit("/", 1)[1], json.loads(body))
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self.answer(401, {"error": "token"})
         if u.path == "/mcp/":
+            if self.command != "POST":
+                return self.answer(405, {})
             q = json.loads(body)
+            if q["method"] == "initialize":
+                return self.answer(200, {"jsonrpc": "2.0", "id": q["id"], "result": {"protocolVersion": q["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "lumid", "version": "1"}}})
+            if q["method"] == "tools/list":
+                return self.answer(200, {"jsonrpc": "2.0", "id": q["id"], "result": {"tools": []}})
+            if "id" not in q:
+                return self.answer(202, b"")
             try:
                 result = {"structuredContent": self.sandbox(q["params"]["name"], q["params"]["arguments"]), "isError": False}
             except LookupError as e:
@@ -129,6 +140,23 @@ class Handler(BaseHTTPRequestHandler):
         return self.api(self.command, u, json.loads(body or b"{}"))
 
     do_GET = do_POST = do_DELETE = do_HEAD = handle_all
+
+    def login(self, step, body):
+        if self.headers.get("Authorization"):
+            return self.answer(400, {"message": "signing in carries no token"})
+        if step == "start":
+            n = len(LOGINS)
+            code = "BCDF-GHJ" + "KLMNPQRST"[n]
+            LOGINS[f"{n:064x}"] = {"code": code, "machine": body["machine"], "state": "pending"}
+            return self.answer(200, {"data": {"device_code": f"{n:064x}", "user_code": code, "interval": 2, "expires_in": 600,
+                                              "verify_url": f"http://127.0.0.1:{PORT}/studio/account/connect/claude-code?code={code}"}})
+        ask = LOGINS.get(body["device_code"])
+        if ask is None or ask["state"] == "used":
+            return self.answer(404, {"message": "gone"})
+        state = ask["state"]
+        if state != "pending":
+            ask["state"] = "used"
+        return self.answer(200, {"data": {"state": state, **({"token": TOKEN} if state == "approved" else {})}})
 
     def api(self, method, u, body):
         path = u.path.removeprefix("/api/v1/me")
@@ -246,9 +274,11 @@ class Handler(BaseHTTPRequestHandler):
                     ANSWERS[old["id"]] = {"status": "cancelled", "reason": "replaced by a newer request", "at": time.time()}
                 REQUESTS[q["terminal_id"]] = {"id": rid, "ref": q["ref"], "_at": time.time()}
                 return self.answer(200, {"request_id": rid})
+            if what == "login":  # the page on lum.id
+                next(v for v in LOGINS.values() if v["code"] == q["code"])["state"] = q["state"]
             if what == "mode":
                 MODE.update(q)
-            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "feedback": FEEDBACK,
+            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "feedback": FEEDBACK, "logins": list(LOGINS.values()),
                                      "boxes": {k: {n: v for n, v in b.items() if n != "pieces"} for k, b in BOXES.items()}})
 
     def serve_git(self, u, body):

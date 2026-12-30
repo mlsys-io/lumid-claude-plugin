@@ -10,7 +10,7 @@ If Lumid is down, Claude Code works as usual. The plugin makes no prompt, turn o
 - A recent Claude Code (made and tested with 2.1.358), in a terminal on Linux or macOS. Only Linux has been tested.
 - `git`. For pull request and check status also `gh`, signed in as you.
 - The Workspace app, installed in Lumid Studio.
-- A lum.id token with the scopes `mcp` and `xp:git`. The Claude Code button in Studio makes one.
+- A lum.id account.
 
 ## Install
 
@@ -20,19 +20,28 @@ At the prompt of a terminal session:
 /plugin install lumid --marketplace mlsys-io/lumid-claude-plugin
 ```
 
-Answer `y`, choose the user scope, and enter the token when asked. To try a local copy instead, name its folder:
+Answer `y`, choose the user scope, and leave the token empty. Then sign in:
+
+```
+/lumid:login
+```
+
+It shows a link and a short code. Open the link, check that the page shows the same code, and press Approve. To try a local copy instead, name its folder:
 
 ```
 claude plugin install lumid --marketplace /path/to/lumid-claude-plugin
 ```
 
-Then run `/plugin`, choose `lumid`, and set the token. Do not put the token on a command line: other programs on the machine could read it there.
-Claude Code keeps it in its secure storage, not in `settings.json`.
+Signing in makes a "Claude Code" token: it may use the Lumid tools and git on xp.io, ends after 90 days, and can be revoked in Lumid Studio under
+Personal access tokens. Nobody sees or copies it, and it is never on a command line. The plugin keeps it in Claude Code's secure storage, not in
+`settings.json`. If you choose git and the Lumid tools too, git's credential helper gets it for xp.io (the plain file `~/.git-credentials` when you
+have no helper), and Claude Code's own configuration gets it for the `lumid` MCP server.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
+| `/lumid:login` | Signs this computer in, by approving it on lum.id |
 | `/lumid:sessions` | Lists your sessions. Add a number or name to switch to one |
 | `/lumid:new <title> [--area <area>]` | Creates a session, after asking. With its own git worktree, which this terminal then moves to, or for this terminal as it is |
 | `/lumid:done` | Merges the notes to `main` and marks the session as concluded, after asking. Your code stays as it is |
