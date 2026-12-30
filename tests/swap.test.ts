@@ -31,12 +31,14 @@ function setup(change: (w: World) => void = () => {}) {
     save: async () => { w.log.push('save') },
     ask: async (_q, options) => { w.log.push('ask'); return options[0] ?? '' },
     take: async () => { w.log.push('take'); return 'free' },
+    away: async () => 'no',
+    bring: async id => { w.log.push('bring'); return { sessionId: id } },
     load: async id => { w.log.push('load'); w.sid = id; return { id } },
     opened: async () => { w.log.push('opened') },
     notice: async text => { w.log.push(`notice ${text}`) },
     sleep: async ms => { w.t += ms; w.onSleep(); if (w.t > 3_600_000) throw new Error('endless') },
     now: async () => w.t,
-    ...Object.fromEntries((['running', 'save', 'load', 'resolve', 'ask', 'take', 'isFolder'] as const).filter(k => w[k]).map(k => [k, w[k]])),
+    ...Object.fromEntries((['running', 'save', 'load', 'resolve', 'ask', 'take', 'isFolder', 'away', 'bring'] as const).filter(k => w[k]).map(k => [k, w[k]])),
   }
   return { w, swap: new Swapper(deps) }
 }
@@ -219,4 +221,49 @@ test('a newer request replaces one that waits', async () => {
   const [a, b] = await Promise.all([first, second])
   expect(b.status).toBe('done')
   expect(['cancelled', 'done']).toContain(a.status)
+})
+
+test('in the cloud: it is brought back before it opens, and is not saved over first', async () => {
+  let isAway = true
+  const r = await outcome(w => { w.away = async () => (isAway ? 'ours' : 'no'); w.bring = async id => { w.log.push('bring'); isAway = false; return { sessionId: id } } })
+  expect(r.status).toBe('done')
+  expect(r.log.filter(l => ['bring', 'save', 'load'].includes(l))).toEqual(['bring', 'save', 'load'])
+})
+
+test('in the cloud: left there, nothing opens', async () => {
+  const r = await outcome(w => { w.away = async () => 'ours'; w.bring = async () => ({ status: 'cancelled', reason: 'Nothing was brought back.' }) })
+  expect(r.status).toBe('cancelled')
+  expect(r.log).not.toContain('load')
+})
+
+test('in the cloud, and the conversation went on here too: the one that came back opens', async () => {
+  const OTHER = '00000000-0000-4000-8000-000000000003'
+  let isAway = true
+  const seen: string[] = []
+  const r = await outcome(w => {
+    w.away = async () => (isAway ? 'ours' : 'no')
+    w.bring = async () => { isAway = false; return { sessionId: OTHER } }
+    w.load = async id => { seen.push(id); return { id } }
+  })
+  expect(r.status).toBe('done')
+  expect(seen).toEqual([OTHER])
+})
+
+test('in the cloud, of another folder: it comes back, and this terminal moves there', async () => {
+  const back = (w: World) => { let isAway = true; w.answer.project_dir = '/other'; w.away = async () => (isAway ? 'ours' : 'no'); w.bring = async id => { w.log.push('bring'); isAway = false; return { sessionId: id } } }
+  const r = await outcome(back)
+  expect(r.status).toBe('done')
+  expect(steps(r.log)).toEqual(['resolve', 'bring', 'save', 'resolve', 'clear', 'cd /other', 'load', 'opened'])
+  const stayed = await outcome(w => { back(w); w.isDeclined = true })
+  expect(stayed.reason).toBe(`It is back from the cloud, and you stayed in this folder. Run: cd /other && claude --resume ${THERE}`)
+})
+
+test('in the cloud, sent from another machine: bring says so', async () => {
+  const r = await outcome(w => { w.answer.machine = 'laptop'; w.away = async () => 'theirs'; w.bring = async () => ({ status: 'refused', reason: 'Bring it back there.' }) })
+  expect(r.reason).toBe('Bring it back there.')
+})
+
+test('in the cloud, but its old copy is open in this terminal: it must be left first', async () => {
+  const r = await outcome(w => { w.answer.session_id = HERE; w.away = async () => 'ours' })
+  expect(r.reason).toContain('Type /clear')
 })

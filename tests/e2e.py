@@ -1,6 +1,6 @@
 """End to end: the real Claude Code in tmux, with a throwaway home, config, token and fake servers. Nothing real is touched.
 
-    python3 -I tests/e2e.py [--later | --login | --move | --move-busy | --folder] [--keep]
+    python3 -I tests/e2e.py [--later | --login | --move | --move-busy | --folder | --cloud | --cloud-again | --cloud-trouble] [--keep]
 """
 
 import json
@@ -18,7 +18,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 S = Path(tempfile.mkdtemp(prefix="lumid-e2e-"))
-PORT = 18941 if "--login" in sys.argv else 18951 if "--move" in sys.argv else 18961 if "--move-busy" in sys.argv else 18971 if "--folder" in sys.argv else 18931
+PORT = {"--later": 18933, "--login": 18941, "--move": 18951, "--move-busy": 18961, "--folder": 18971, "--cloud": 18973, "--cloud-trouble": 18981, "--cloud-again": 18991}.get(next((a for a in sys.argv[1:] if a != "--keep"), ""), 18931)
 BASE = f"http://127.0.0.1:{PORT}"
 TOKEN = "lm_" + "pat_live_" + "FakeForTests0123456789"
 PLANTED = ["gh" + "p_" + "FaKe1234567890abcdefGHIJKLmnop", "hunter2-" + "planted", "bk_" + "live_" + "Fake99887766"]
@@ -205,6 +205,11 @@ def run(proj, other):
     if "--move" in sys.argv or "--move-busy" in sys.argv:
         saved("bravo", b_id, machine, proj)
         return move(proj, b_id) if "--move" in sys.argv else move_busy(proj, other, b_id)
+    if "--cloud" in sys.argv or "--cloud-again" in sys.argv or "--cloud-trouble" in sys.argv:
+        saved("bravo", b_id, machine, proj)
+        (S / "bin/npm").write_text('#!/bin/sh\nmkdir -p "$4/bin" && ln -sf ' + CLAUDE + ' "$4/bin/claude"\n')
+        (S / "bin/npm").chmod(0o755)
+        return (cloud if "--cloud" in sys.argv else cloud_again if "--cloud-again" in sys.argv else cloud_trouble)(proj, b_id)
     for exp, sid, m, folder in (("bravo", b_id, machine, proj), ("romeo", r_id, machine, proj), ("oscar", o_id, machine, other), ("laptop", str(uuid.uuid4()), "laptop", proj)):
         saved(exp, sid, m, folder)
 
@@ -422,6 +427,183 @@ def move_busy(proj, other, b_id):
     a.say("/lumid:sessions bravo")
     check("closed by hand: it opens without a question", a.shows("SLOW again", 20))
     no_hook_failed()
+
+
+def box_of():
+    k = next(k for k, b in ctl("state")["boxes"].items() if b["state"] == "running" and b["metadata"].get("cloud_session"))
+    return k, S / "boxes" / k
+
+
+def send(term, words=""):
+    term.say(f"/lumid:sessions send {words}".strip())
+    return term.choose("Move bravo to the cloud")
+
+
+def cloud(proj, b_id):
+    """A session goes to the cloud and comes back, with everything."""
+    g = lambda *a, d=proj: sh("git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", *a).strip()
+    key = re.sub(r"[^A-Za-z0-9]", "-", str(proj))
+    memory = S / "cfg/projects" / key / "memory"
+    memory.mkdir(parents=True)
+    (memory / "MEMORY.md").write_text("- one fact\n"), (memory / "keys.md").write_text(f"the key is {PLANTED[0]}\n")
+    a = Term("a", proj, "--permission-mode", "default")
+    a.terminal(), a.say("/lumid:sessions send")
+    check("a conversation that is no Lumid session stays", a.shows("Only a Lumid session can go", 10))
+    a.say("/lumid:sessions bravo"), a.shows("BRAVO answer")
+    a.say(f"kilo was said here, {PLANTED[2]}"), a.shows("FAKE REPLY"), time.sleep(1.5)
+    a.say("/lumid:sessions send ASKME to go on")
+    want = [r"The whole conversation \([\d.]+ MB\)", r"CAREFUL: \d+ places? in it", r"branch fix/x, commit \w{8}.* 2 files not in a commit", r"CAREFUL: these 2 files look.*fixture.txt, untracked.txt",
+            r"1 note; 1 more that look", r"it asks before it changes files", r"Lumid's admins can read it"]
+    a.shows("Move bravo to the cloud"), a.shows("Send it", 5)
+    flat = re.sub(r"[\s│]+", " ", a.screen())
+    missing = [w for w in want if not re.search(w, flat)]
+    check("it says what leaves the computer, and what looks like a key", not missing, f"{missing} {a.screen()}" if missing else "")
+    time.sleep(1), a.keys("Down"), time.sleep(0.3), a.keys("Enter")
+    check("Cancel sends nothing", a.shows("Nothing was sent", 10) and not ctl("state")["boxes"] and "BRAVO answer" in a.screen())
+
+    before = g("status", "--porcelain")
+    begun = time.time()
+    send(a, "ASKME to go on")
+    check("it goes, and this terminal is empty", a.shows("bravo goes on in the cloud", 60) and "BRAVO" not in a.screen() and not holding(b_id), f"{time.time() - begun:.1f}s" if "goes on in" in a.screen() else a.screen()[-1500:])
+    check("nothing in the repository here changed", g("status", "--porcelain") == before)
+    k, box = box_of()
+    top = box / "top"
+    check("the code is there as it was here, also what was not committed", (top / "Makefile").read_text() == (proj / "Makefile").read_text() and (top / "untracked.txt").exists() and g("status", "--porcelain", d=top) == before and g("branch", "--show-current", d=top) == "fix/x")
+    check("what git ignores is not", not (top / "ignored.txt").exists())
+    check("nor is the note with a key", sorted(p.name for p in box.glob(".claude/projects/*/memory/*")) == ["MEMORY.md"])
+    everything = b"".join(p.read_bytes() for p in box.rglob("*") if p.is_file() and not p.is_symlink())
+    state = ctl("state")
+    check("only the session's own token is there", TOKEN.encode() not in everything and state["cloud_token"].encode() in everything and PLANTED[1].encode() not in everything)
+    asked = state["boxes"][k]["asked"]
+    check("the sandbox sleeps at its time and is kept for a week", asked["auto_pause"] is True and asked["paused_retention_s"] == 604800 and 28000 < state["boxes"][k]["timeout"] <= 28800)
+    check("Claude there has a question, and it waits", bool(wait(lambda: ctl("state")["cloud"]["needs"] == "Bash", 20)), json.dumps(ctl("state")["cloud"]))
+    a.say("/lumid:sessions")
+    check("the list says so", a.shows(r"bravo .*in the cloud, where it waits for your permission to use Bash", 10), a.screen()[-900:])
+    a.say("/lumid:sessions send")
+    check("an empty conversation cannot be sent", a.shows("Only a Lumid session can go", 10))
+    m = Term("m", proj, "--resume", b_id)
+    check("opened by hand meanwhile: it says where the session is", m.shows("bravo is in the cloud. This is how it was before", 20), m.screen()[-900:])
+    m.say("/exit"), wait(lambda: not m.alive(), 10)
+
+    (top / "Makefile").write_text("test:\n\t@echo from the cloud\n"), g("add", "Makefile", d=top), g("commit", "-qm", "cloud work", d=top)
+    (top / "new.txt").write_text("loose\n"), (next(box.glob(".claude/projects/*/memory")) / "MEMORY.md").write_text("- one fact\n- two facts\n")
+    a.say("/lumid:sessions bravo"), a.choose("Bring it back here", down=1)
+    check("Leave it there changes nothing", a.shows("Nothing was brought back", 10) and ctl("state")["cloud"] and "from the cloud" not in (proj / "Makefile").read_text())
+    a.say("/lumid:sessions bravo")
+    check("it asks before it comes back", a.choose("in the cloud, where it waits for your permission to use Bash. Bring it back"))
+    check("it is back, with what was said there", a.shows("ASKME to go on", 40) and a.shows("bravo is back from the cloud", 10), a.screen()[-1800:])
+    check("the code is in place, committed and not committed as there", (proj / "Makefile").read_text().endswith("cloud\n") and g("log", "-1", "--format=%s") == "cloud work" and sorted(g("status", "--porcelain").split("\n")) == ["?? new.txt", "?? untracked.txt"] and (proj / "ignored.txt").exists(), g("status", "--porcelain"))
+    check("Claude's memory came with it, and the note with a key is still here", "two facts" in (memory / "MEMORY.md").read_text() and (memory / "keys.md").exists())
+    state = ctl("state")
+    check("the sandbox and its token are gone", state["cloud"] is None and not live())
+    check("no ref of ours is left in the repository", "refs/lumid" not in g("for-each-ref"))
+    a.say("november after it came back")
+    file = S / "cfg/projects" / key / f"{b_id}.jsonl"
+    check("the conversation goes on in the same file, as one thread", a.shows("FAKE REPLY", 15) and bool(wait(lambda: thread(file, "november", ("BRAVO", "kilo", "ASKME")), 10)))
+
+    clean_after()
+
+
+def cloud_again(proj, b_id):
+    """Coming back to code that changed here too, and what the terminal says by itself."""
+    g = lambda *a, d=proj: sh("git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", *a).strip()
+    a = Term("a", proj, "--permission-mode", "auto")  # no turn yet, so the conversation's file does not know it
+    a.terminal(), a.say("/lumid:sessions bravo"), a.shows("BRAVO answer"), time.sleep(1.5)
+    a.say("/lumid:sessions send")
+    check("it names the permission mode of now", a.shows(r"it edits files by itself and asks before commands \(auto mode does not", 15), a.screen()[-1800:])
+    a.choose("Move bravo to the cloud"), a.shows("bravo goes on in the cloud", 60)
+    _, box = box_of()
+    check("and that is the mode there", json.loads((box / ".lumid-cloud/job.json").read_text())["mode"] == "acceptEdits")
+    (box / "top/untracked.txt").write_text("changed there, not committed\n")
+    g("switch", "-qc", "side", d=box / "top"), g("commit", "-q", "--allow-empty", "-m", "on the side", d=box / "top"), g("switch", "-q", "fix/x", d=box / "top")
+    a.say("/lumid:sessions bravo"), a.choose("Bring it back here")
+    check("changes that were not committed there are not committed here, and its other branch is here too", a.shows("Its branch side is here as cloud/bravo-side", 40) and "changed there" in (proj / "untracked.txt").read_text()
+          and "?? untracked.txt" in g("status", "--porcelain") and g("log", "-1", "--format=%s", "cloud/bravo-side") == "on the side" and g("log", "-1", "--format=%s") == "a", a.screen()[-1500:])
+
+    # Both sides change.
+    time.sleep(2), send(a, "more of it")
+    a.shows("bravo goes on in the cloud", 60)
+    check("the end of the work is told here", a.shows("bravo in the cloud has finished what it was told", 90), a.screen()[-900:])
+    _, box = box_of()
+    (box / "top/Makefile").write_text("test:\n\t@echo cloud again\n"), (box / "top/.mcp.json").write_text("{}")
+    (proj / "Makefile").write_text("test:\n\t@echo home again\n")
+    was = g("rev-parse", "HEAD")
+    a.say("/lumid:sessions bravo"), a.choose("Bring it back here")
+    check("both changed: the cloud's code is on a branch, and nothing here is touched", a.shows("on the branch cloud/bravo", 40) and "home again" in (proj / "Makefile").read_text() and g("rev-parse", "HEAD") == was and "cloud again" in g("show", "cloud/bravo:Makefile"), a.screen()[-1500:])
+
+    # A file that starts programs is never put in place by itself.
+    time.sleep(2), send(a, "third time"), a.shows("bravo goes on in the cloud", 60)
+    _, box = box_of()
+    (box / "top/.mcp.json").write_text("{}")
+    a.say("/lumid:sessions bravo"), a.choose("Bring it back here")
+    check("a file that can start programs waits on a branch", a.shows("changed .mcp.json, which can start", 40) and not (proj / ".mcp.json").exists() and "cloud/bravo-2" in g("branch"), a.screen()[-1500:])
+    clean_after()
+
+
+def thread(file, end, words):
+    """Do the words come before `end`, by the links from row to row, as Claude Code reads them?"""
+    rows = {}
+    for l in file.read_text().splitlines():
+        r = json.loads(l)
+        if "uuid" in r:
+            rows[r["uuid"]] = r
+    at = next((r for r in rows.values() if end in json.dumps(r.get("message", ""))), None)
+    text = ""
+    while at:
+        text += json.dumps(at.get("message", ""))
+        at = rows.get(at.get("parentUuid") or at.get("logicalParentUuid"))
+    return all(w in text for w in words)
+
+
+def clean_after():
+    check("no packed copy is left on this machine", not list((S / "home/.lumid/tmp").iterdir()), str(list((S / "home/.lumid/tmp").iterdir())))
+    logs = "".join(p.read_text(errors="replace") for p in S.glob("debug-*.log"))
+    check("no token is in a debug log", len(logs) > 1000 and TOKEN not in logs and "lm_pat_live_" not in logs.replace(TOKEN, ""))
+    no_hook_failed()
+
+
+def cloud_trouble(proj, b_id):
+    """What can go wrong on the way, there, and on the way back."""
+    a = Term("a", proj, "--permission-mode", "default")
+    a.terminal(), a.say("/lumid:sessions bravo"), a.shows("BRAVO answer")
+    home = lambda: "BRAVO answer" in a.screen() and holding(b_id)
+    ctl("mode", asleep_after=1)
+    send(a)
+    check("the computer slept while it was sent: the session is still here, whole", a.shows("bravo was not sent, and nothing here has changed", 90) and bool(wait(home, 10)) and ctl("state")["cloud"] is None, a.screen()[-1500:])
+    check("and nothing of it is left there", bool(wait(lambda: not [b for b in ctl("state")["boxes"].values() if b["state"] != "killed"], 10)))
+    send(a), a.shows("Sending bravo to the cloud.*Cancel", 10), a.keys("0")
+    check("Cancel on the way keeps it here", a.shows("Cancelled. bravo was not sent", 40) and bool(wait(home, 10)), a.screen()[-900:])
+
+    ctl("mode", lose_start=True)
+    send(a)
+    check("no answer when Claude was started: it is not opened twice", a.shows("may have started in the cloud all the same", 150) and not holding(b_id), a.screen()[-900:])
+    ctl("mode", down=False)
+    a.say("/lumid:sessions bravo"), a.choose("Bring it back here")
+    check("and it comes back later", a.shows("bravo is back from the cloud", 40), a.screen()[-900:])
+
+    # The time is up: Claude ends two minutes before the sandbox goes to sleep.
+    ctl("mode", life=140), time.sleep(1.5)
+    send(a, "ASKME until the end"), a.shows("bravo goes on in the cloud", 60)
+    check("two minutes before its time is up, Claude ends", bool(wait(lambda: (ctl("state")["cloud"] or {}).get("state") == "ended", 60)))
+    k, _ = box_of()
+    ctl("box", id=k, set={"state": "paused"}), ctl("mode", life=28800)
+    a.say("/lumid:sessions bravo"), a.choose("in the cloud, where it has stopped. Bring it back")
+    check("brought back from sleep, it says why it stopped", a.shows("the time was up", 40) and a.shows("ASKME until the end", 5), a.screen()[-1500:])
+
+    # The conversation went on here too.
+    time.sleep(1.5), send(a, "said in the cloud"), a.shows("bravo goes on in the cloud", 60)
+    b = Term("b", proj, "--resume", b_id)
+    b.shows("is in the cloud"), b.say("said at home"), b.shows("FAKE REPLY"), time.sleep(1), b.say("/exit"), wait(lambda: not b.alive(), 10)
+    a.say("/lumid:sessions bravo"), a.choose("Bring it back here")
+    check("it went on here too: the one from the cloud opens under its own id, and the other stays", a.shows("went on here too while it was away", 40) and a.shows("said in the cloud", 5) and not holding(b_id)
+          and "said at home" in next((S / "cfg/projects").glob(f"*/{b_id}.jsonl")).read_text(), a.screen()[-1500:])
+
+    time.sleep(1.5), send(a, "to be lost"), a.shows("bravo goes on in the cloud", 60)
+    k, _ = box_of()
+    ctl("box", id=k, set={"state": "expired"})
+    a.say("/lumid:sessions bravo")
+    check("its sandbox is gone: it opens as it was sent", a.choose("its sandbox is gone") and a.shows("said in the cloud", 20) and bool(wait(lambda: ctl("state")["cloud"] is None, 10)), a.screen()[-1500:])
+    clean_after()
 
 
 def folders(proj, b_id, machine):

@@ -1,0 +1,293 @@
+"""Runs inside a cloud session's sandbox, as its ordinary user. Standard library only.
+
+    python3 -I cloud_runner.py setup     puts the code, the conversation and Claude's memory in their places
+    python3 -I cloud_runner.py run       lets Claude go on until it is done, has a question, or its time is up
+    python3 -I cloud_runner.py stop      ends Claude, and waits until it has ended
+    python3 -I cloud_runner.py collect   writes what is to come home into out/, and prints what that is
+
+Everything is in one folder, FOLDER: in/ is what came from home, job.json says what to do, token is the session's own
+lum.id token (it can use Claude and nothing else), state.json is how it stands, out/ is what goes home.
+
+The code lies at the same path as at home, so that the paths in the conversation are right.
+"""
+
+import base64
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+FOLDER = Path(os.environ.get("LUMID_CLOUD_FOLDER") or Path.home() / ".lumid-cloud")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,120}\.md")
+STOP_BEFORE = 120  # seconds: Claude ends before the sandbox pauses, so that it never pauses in the middle of a sentence
+
+
+def job():
+    return json.loads((FOLDER / "job.json").read_text())
+
+
+def say(**state):
+    tmp = FOLDER / f"state.{os.getpid()}.{threading.get_ident()}"
+    tmp.write_text(json.dumps(state))
+    tmp.replace(FOLDER / "state.json")
+
+
+def state():
+    try:
+        return json.loads((FOLDER / "state.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def git(top, *args, env=None, check=True):
+    who = ["-c", "user.name=Claude in the cloud", "-c", "user.email=cloud@lum.id"]
+    r = subprocess.run(["git", "-C", top, *who, *args], capture_output=True, text=True, env={**os.environ, **(env or {})})
+    if check and r.returncode:
+        raise SystemExit(f"git {args[0]} failed: {r.stderr[-500:]}")
+    return r.stdout.strip()
+
+
+def conversation(j):
+    return Path.home() / ".claude/projects" / j["project"] / f"{j['conversation']}.jsonl"
+
+
+def memories(j):
+    """Claude Code keeps memory with the repository, and the conversation with the folder it was started in."""
+    return Path.home() / ".claude/projects" / j["memory"] / "memory"
+
+
+def setup():
+    j = job()
+    top = Path(j["top"])
+    bare = FOLDER / "code.git"
+    shutil.rmtree(bare, ignore_errors=True)
+    bare.mkdir()
+    subprocess.run(["tar", "-xzf", FOLDER / "in/code.tar.gz", "-C", bare], check=True)
+    shutil.rmtree(top / ".git", ignore_errors=True)
+    shutil.move(bare, top / ".git")
+    git(top, "config", "core.bare", "false")
+    # First everything as it was at home; then the branch goes back one step, and what was not committed there is not committed here.
+    git(top, "update-ref", "--no-deref", "HEAD", j["sent"])
+    git(top, "reset", "-q", "--hard", j["sent"])
+    if j["branch"]:
+        git(top, "symbolic-ref", "HEAD", f"refs/heads/{j['branch']}")
+        git(top, "update-ref", f"refs/heads/{j['branch']}", j["head"])
+        git(top, "reset", "-q", "--mixed", j["head"])
+    else:
+        git(top, "reset", "-q", "--mixed", j["head"])
+    talk = conversation(j)
+    talk.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(FOLDER / "in/conversation.gz") as f, open(talk, "wb") as t:
+        shutil.copyfileobj(f, t)
+    if talk.stat().st_size != j["size"] or digest(talk) != j["sha256"]:
+        raise SystemExit("the conversation did not arrive whole")
+    memory = memories(j)
+    for name, text in json.loads((FOLDER / "in/memory.json").read_text()).items():
+        if NAME.fullmatch(name):
+            memory.mkdir(parents=True, exist_ok=True)
+            (memory / name).write_bytes(base64.b64decode(text))
+    say(state="ready")
+    print("ready")
+
+
+def digest(path, most=None):
+    h, left = hashlib.sha256(), most
+    with open(path, "rb") as f:
+        while (left is None or left > 0) and (piece := f.read(1 << 20 if left is None else min(left, 1 << 20))):
+            h.update(piece)
+            left = None if left is None else left - len(piece)
+    return h.hexdigest()
+
+
+class Run:
+    def __init__(self):
+        self.job = job()
+        self.token = (FOLDER / "token").read_text().strip()
+        self.now = ("starting", "")
+        self.why = ""
+        self.told = threading.Event()
+        self.over = threading.Event()
+        self.lock = threading.Lock()
+
+    def turn(self, what, needs=""):
+        with self.lock:
+            if self.now != (what, needs):
+                self.now = (what, needs)
+                say(state=what, needs=needs, why=self.why)
+                self.told.set()
+
+    def report(self):
+        """Tells lum.id how it stands: at once when that changes, else every minute. False when lum.id says it is over."""
+        what, needs = self.now
+        req = urllib.request.Request(
+            f"{self.job['lumid']}/api/v1/me/cloud-sessions/{self.job['id']}/state",
+            json.dumps({"state": what, "needs": needs}).encode(),
+            {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}", "User-Agent": "lumid-cloud-runner"},
+        )
+        try:
+            urllib.request.urlopen(req, timeout=20).read()
+        except urllib.error.HTTPError as e:
+            return e.code not in (401, 404)
+        except OSError:
+            pass  # lum.id was away for a moment; the next minute tells it
+        return True
+
+    def reporter(self):
+        while not self.over.is_set():
+            self.told.wait(60)
+            self.told.clear()
+            if not self.report():
+                self.end("Lumid ended this session")
+                return
+            time.sleep(1)
+
+    def clock(self):
+        while not self.over.wait(5):
+            if time.time() > self.job["ends"] - STOP_BEFORE:
+                self.end("the time was up")
+                return
+
+    def end(self, why):
+        self.why = self.why or why
+        if self.claude.poll() is None:
+            self.claude.terminate()
+            try:
+                self.claude.wait(20)
+            except subprocess.TimeoutExpired:
+                self.claude.kill()
+
+    def go(self):
+        j = self.job
+        env = {
+            **os.environ, "ANTHROPIC_BASE_URL": j["claude"], "ANTHROPIC_AUTH_TOKEN": self.token,
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
+            "PATH": f"{Path.home()}/.lumid-cloud/claude/bin:{os.environ['PATH']}",
+        }
+        args = [j.get("exe") or "claude", "-p", "--verbose", "--resume", j["conversation"], "--input-format", "stream-json", "--output-format", "stream-json",
+                "--permission-prompt-tool", "stdio", "--permission-mode", j["mode"], *(["--model", j["model"]] if j.get("model") else [])]
+        errors = open(FOLDER / "claude.err", "wb")
+        self.claude = subprocess.Popen(args, cwd=j["root"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, start_new_session=True)
+        (FOLDER / "pid").write_text(str(os.getpid()))
+        signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=self.end, args=("it was called home",)).start())
+        self.turn("busy")
+        reporter = threading.Thread(target=self.reporter, daemon=True)
+        reporter.start()
+        threading.Thread(target=self.clock, daemon=True).start()
+        self.claude.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": j["say"]}}) + "\n").encode())
+        self.claude.stdin.flush()
+        waiting = {}
+        result = None
+        for line in self.claude.stdout:
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            kind = m.get("type")
+            if kind == "control_request" and m.get("request", {}).get("subtype") == "can_use_tool":
+                # Never answered here: only the person may, at home.
+                waiting[m.get("request_id")] = str(m["request"].get("tool_name", ""))[:80]
+                self.turn("waiting", next(iter(waiting.values())))
+            elif kind == "control_cancel_request":
+                waiting.pop(m.get("request_id"), None)
+                if not waiting:
+                    self.turn("busy")
+            elif kind == "result":
+                result = m
+                break
+        if result is not None:
+            self.why = self.why or (f"an error, {str(result.get('result') or '')[:200]}" if result.get("is_error") else "")
+            self.claude.stdin.close()
+            try:
+                self.claude.wait(60)  # it writes the last of the conversation
+            except subprocess.TimeoutExpired:
+                self.end("")
+        else:
+            self.claude.wait()
+            self.why = self.why or "Claude stopped with an error"
+        self.turn("ended" if self.why else "idle")
+        self.over.set()
+        self.told.clear()
+        self.report()
+        (FOLDER / "pid").unlink(missing_ok=True)
+
+
+def stop():
+    try:
+        pid = int((FOLDER / "pid").read_text())
+        if b"cloud_runner" not in Path(f"/proc/{pid}/cmdline").read_bytes():
+            raise ProcessLookupError
+        os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError):
+        print("stopped")
+        return
+    for _ in range(90):
+        if not (FOLDER / "pid").exists():
+            print("stopped")
+            return
+        time.sleep(0.5)
+    raise SystemExit("Claude did not stop")
+
+
+def collect(whole=False):
+    j = job()
+    top, out, talk = j["top"], FOLDER / "out", conversation(j)
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir()
+    size = talk.stat().st_size
+    grown = not whole and size >= j["size"] and digest(talk, j["size"]) == j["sha256"]
+    with open(talk, "rb") as f, gzip.open(out / "conversation.gz", "wb") as g:
+        f.seek(j["size"] if grown else 0)
+        shutil.copyfileobj(f, g)
+    sent = {n: hashlib.sha256(base64.b64decode(t)).hexdigest() for n, t in json.loads((FOLDER / "in/memory.json").read_text()).items()}
+    notes = {}
+    memory = memories(j)
+    for p in sorted(memory.glob("*.md")) if memory.is_dir() else []:
+        if NAME.fullmatch(p.name) and p.is_file() and not p.is_symlink() and p.stat().st_size < 1 << 20:
+            data = p.read_bytes()
+            if hashlib.sha256(data).hexdigest() != sent.get(p.name):
+                notes[p.name] = base64.b64encode(data).decode()
+    (out / "memory.json").write_text(json.dumps(notes))
+    index = {"GIT_INDEX_FILE": str(FOLDER / "index")}
+    (FOLDER / "index").unlink(missing_ok=True)
+    head = git(top, "rev-parse", "HEAD")
+    git(top, "read-tree", head, env=index)
+    git(top, "add", "-A", env=index)
+    tree = git(top, "write-tree", env=index)
+    work = git(top, "commit-tree", tree, "-p", head, "-m", "Not committed in the cloud") if tree != git(top, "rev-parse", f"{head}^{{tree}}") else head
+    branch = git(top, "symbolic-ref", "-q", "--short", "HEAD", check=False)
+    git(top, "update-ref", "refs/lumid/head", head)
+    git(top, "update-ref", "refs/lumid/work", work)
+    # Other branches that Claude made, unless what is on them comes home already.
+    others = {}
+    for line in git(top, "for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads").splitlines():
+        sha, name = line.split(" ", 1)
+        known = any(subprocess.run(["git", "-C", top, "merge-base", "--is-ancestor", sha, c]).returncode == 0 for c in (head, j["head"]))
+        if name != branch and not known and len(others) < 20:
+            others[name] = sha
+            git(top, "update-ref", f"refs/lumid/other/{len(others) - 1}", sha)
+    changed = tree != git(top, "rev-parse", f"{j['sent']}^{{tree}}") or head != j["head"] or bool(others)
+    if changed:
+        # git leaves a ref out of a bundle when the other side has its commit; home does the same.
+        refs = [*(["refs/lumid/head"] if head != j["head"] else []), *(["refs/lumid/work"] if work != j["head"] else []), *(f"refs/lumid/other/{i}" for i in range(len(others)))]
+        git(top, "bundle", "create", "-q", str(out / "code.bundle"), *refs, f"^{j['head']}")
+    files = {p.name: {"size": p.stat().st_size, "sha256": digest(p)} for p in out.iterdir()}
+    print(json.dumps({"files": files, "grown": grown, "tail": size - (j["size"] if grown else 0), "head": head, "work": work, "branch": branch, "others": list(others), "changed": changed, "state": state()}))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    what = sys.argv[1] if len(sys.argv) > 1 else ""
+    if what == "run":
+        Run().go()
+    else:
+        {"setup": setup, "stop": stop, "collect": lambda: collect("whole" in sys.argv[2:])}[what]()

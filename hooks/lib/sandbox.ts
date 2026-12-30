@@ -20,7 +20,7 @@ const WORDS: Record<string, string> = {
 const BUSY = new Set(['rate_limited', 'too_many_requests'])
 const TRY_AGAIN = new Set(['', 'rate_limited', 'too_many_requests', 'sandboxes_unavailable', 'sandbox_unreachable'])
 
-export type Spec = { template: string; isDocker: boolean; size: string; seconds: number; metadata: Record<string, string>; key: string }
+export type Spec = { template: string; isDocker: boolean; size: string; seconds: number; /** Seconds it is kept, asleep, after its time; without this it is then gone. */ keep?: number; metadata: Record<string, string>; key: string }
 export type Job = { id: string; user: 'user' | 'root' }
 export type JobState = { isRunning: boolean; exitCode: number | null; tail: string }
 
@@ -34,7 +34,7 @@ export const uploadSeconds = (pieces: number) => Math.max(3 * pieces, Math.ceil(
 
 // Lumid serves 4 file and process calls at once for one person. One is left for another terminal.
 const AT_ONCE = 3
-const IN_SANDBOX = new Set(['sandbox_write_file', 'sandbox_exec', 'sandbox_process_list'])
+const IN_SANDBOX = new Set(['sandbox_write_file', 'sandbox_read_file', 'sandbox_exec', 'sandbox_process_list'])
 
 export class Sandboxes {
   private going = 0
@@ -102,7 +102,7 @@ export class Sandboxes {
   /** The key makes a repeat answer the same sandbox, so a lost answer does not leave a second one. */
   async create(s: Spec): Promise<string> {
     const made = await this.call('sandbox_create', {
-      template: s.template, size: s.size, timeout_s: s.seconds, metadata: s.metadata, idempotency_key: s.key, ...(s.isDocker ? { docker: true } : {}),
+      template: s.template, size: s.size, timeout_s: s.seconds, metadata: s.metadata, idempotency_key: s.key, ...(s.isDocker ? { docker: true } : {}), ...(s.keep === undefined ? {} : { auto_pause: true, paused_retention_s: s.keep }),
     }, 110_000, 3)
     if (typeof made.id !== 'string' || !/^[a-z0-9]{8,64}$/.test(made.id)) throw new SandboxError('', 'Lumid did not name the sandbox')
     return made.id
@@ -127,6 +127,28 @@ export class Sandboxes {
       if (error instanceof SandboxError && error.code === 'not_found') return false
       throw error
     }
+  }
+
+  /** Asleep is `paused`; `gone` is sure, and no answer throws. */
+  async state(id: string): Promise<'running' | 'paused' | 'gone'> {
+    try {
+      const { state } = await this.call('sandbox_get', { sandbox_id: id }, 15_000)
+      return state === 'killed' || state === 'failed' || state === 'expired' ? 'gone' : state === 'paused' || state === 'pausing' ? 'paused' : 'running'
+    } catch (error) {
+      if (error instanceof SandboxError && error.code === 'not_found') return 'gone'
+      throw error
+    }
+  }
+
+  async setTimeout(id: string, seconds: number): Promise<void> { await this.call('sandbox_set_timeout', { sandbox_id: id, timeout_s: seconds }) }
+
+  async resume(id: string, seconds: number): Promise<void> { await this.call('sandbox_resume', { sandbox_id: id, timeout_s: seconds }, 90_000) }
+
+  /** A small file, as base64. */
+  async read(id: string, path: string): Promise<string> {
+    const r = await this.call('sandbox_read_file', { sandbox_id: id, path, encoding: 'base64', max_bytes: 262_144 }, 60_000)
+    if (typeof r.content !== 'string' || r.truncated === true) throw new SandboxError('', 'a file could not be read')
+    return r.content
   }
 
   async write(id: string, path: string, content: string, o: { isBase64?: true; user?: 'root'; mode?: string } = {}): Promise<void> {
