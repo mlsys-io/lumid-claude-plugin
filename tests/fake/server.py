@@ -118,7 +118,7 @@ class Handler(BaseHTTPRequestHandler):
             f.write(f"{time.time():.2f} {self.command} {self.path} {body.decode(errors='replace')}\n")
         if m := re.fullmatch(r"/_box/(\d+)-(\w+)/", u.path):  # a sandbox's port, as anybody on the internet sees it
             return self.answer(403, b"This preview is private", "text/html") if m[1] == "47000" and BOXES[m[2]]["state"] == "running" else self.answer(502, {"message": "port is not open"})
-        if u.path.startswith("/api/v1/claude-code/login/"):
+        if u.path.startswith("/api/v1/identity/claude-code/login/"):
             return self.login(u.path.rsplit("/", 1)[1], json.loads(body))
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self.answer(401, {"error": "token"})

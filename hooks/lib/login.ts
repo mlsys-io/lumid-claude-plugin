@@ -37,7 +37,7 @@ export class Login {
   constructor(private readonly host: Host, private readonly base: string, private readonly xpUrl: string) {}
 
   private async post(path: string, body: unknown): Promise<{ status: number; body: unknown }> {
-    const res = await this.host.http.fetch(`${this.base}/api/v1/claude-code/login${path}`, {
+    const res = await this.host.http.fetch(`${this.base}/api/v1/identity/claude-code/login${path}`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-lumid-client': 'claude-code-plugin' }, body: JSON.stringify(body), timeoutMs: 8_000, redirect: 'manual',
     })
     try { return { status: res.status, body: JSON.parse(res.text) as unknown } } catch { return { status: res.status, body: null } }
