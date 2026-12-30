@@ -18,6 +18,7 @@ import { Giver, take } from './move'
 import type { Outcome, Running } from './swap'
 import { Swapper } from './swap'
 import { Login } from './login'
+import { Updates } from './update'
 
 const SAVE_EVERY = 10 * 60_000
 const HOUSEKEEPING = 15_000
@@ -48,6 +49,7 @@ export class Runtime {
   binding: Binding | null = null
   api: Api | null = null
   private login: Login
+  private updates: Updates
   swapper: Swapper
   private giver: Giver
   runs: Runs | null = null
@@ -79,6 +81,7 @@ export class Runtime {
   private isKeeping = false
 
   constructor(readonly host: Host, readonly settings: Settings, private readonly show: (view: View) => Promise<void>) {
+    this.updates = new Updates(host)
     this.login = new Login(host, settings.lumidUrl, settings.xpUrl)
     this.swapper = new Swapper({
       resolve: ref => this.need().call('GET', `/me/refs/resolve?ref=${encodeURIComponent(ref)}`, undefined, 5_000),
@@ -191,6 +194,7 @@ export class Runtime {
     host.clock.every(HOUSEKEEPING, () => void this.housekeeping())
     void this.housekeeping()
     host.clock.after(20_000, () => void this.catchUp())
+    if (await this.updates.isSoon().catch(() => false)) await this.updates.offer()
   }
 
   /** Lets go of the conversation once its turn has ended and its notes are saved. This terminal then has an empty one. */
@@ -646,6 +650,7 @@ export class Runtime {
     }
     if (this.problem !== null) return this.problem
     if (this.api === null || this.runs === null) return 'Lumid is still starting. Try again in a moment.'
+    await this.updates.offer()
     try {
       if (name === 'sessions') return await this.sessions(args.trim())
       if (name === 'new') return await this.create(args.trim())

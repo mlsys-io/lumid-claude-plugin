@@ -37,6 +37,14 @@ Personal access tokens. Nobody sees or copies it, and it is never on a command l
 `settings.json`. If you choose git and the Lumid tools too, git's credential helper gets it for xp.io (the plain file `~/.git-credentials` when you
 have no helper), and Claude Code's own configuration gets it for the `lumid` MCP server.
 
+## Updates
+
+Once, after signing in or at your next `/lumid:` command, the plugin asks whether it may keep itself up to date. **Yes** turns on auto-update for this one marketplace in
+your own `settings.json`, the same as the switch in `/plugin`, **Marketplaces**, **lumid**, where you can change it at any time. Claude Code then gets new versions in the
+background, and they work from its next start, or after `/reload-plugins`. It does not ask when you or your organization decided already, or when updates are switched off on this computer.
+
+To update by hand: `/plugin`, **Marketplaces**, **lumid**, **Update marketplace**, then `/reload-plugins`.
+
 ## Commands
 
 | Command | What it does |

@@ -24,6 +24,7 @@ TOKEN = "lm_" + "pat_live_" + "FakeForTests0123456789"
 PLANTED = ["gh" + "p_" + "FaKe1234567890abcdefGHIJKLmnop", "hunter2-" + "planted", "bk_" + "live_" + "Fake99887766"]
 CLAUDE = os.path.realpath(shutil.which("claude"))
 ENV = {
+    "FORCE_AUTOUPDATE_PLUGINS": "1",  # only so that the question about updates may be asked
     "HOME": str(S / "home"), "PATH": f"{S}/bin:{os.environ['PATH']}", "TERM": "xterm-256color", "LANG": "C.UTF-8", "CLAUDE_CONFIG_DIR": str(S / "cfg"),
     "ANTHROPIC_BASE_URL": BASE, "ANTHROPIC_AUTH_TOKEN": "fake-local-only", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
 }
@@ -170,9 +171,10 @@ def main():
         print(out.strip())
         check("token is not in settings.json", TOKEN not in (S / "cfg/settings.json").read_text())
         if "--login" in sys.argv:
-            return login(proj)
-        sh(CLAUDE, "mcp", "add", "--scope", "user", "lumid", "--", sys.executable, "-I", HERE / "fake/mcp.py")
-        run(proj, other)
+            login(proj)
+        else:
+            sh(CLAUDE, "mcp", "add", "--scope", "user", "lumid", "--", sys.executable, "-I", HERE / "fake/mcp.py")
+            run(proj, other)
     finally:
         subprocess.run([*TMUX, "kill-server"], capture_output=True)
         server.terminate()
@@ -662,6 +664,16 @@ def folders(proj, b_id, machine):
     no_hook_failed()
 
 
+def from_github():
+    """As if the plugin had been installed from GitHub, which nothing here can reach."""
+    sh("git", "config", "--global", "url.http://127.0.0.1:1/.insteadOf", "https://github.com/")
+    file = S / "cfg/settings.json"
+    all_ = json.loads(file.read_text())
+    all_["extraKnownMarketplaces"]["lumid"] = {"source": {"source": "github", "repo": "mlsys-io/lumid-claude-plugin"}}
+    file.write_text(json.dumps(all_, indent=2) + "\n")
+    return all_
+
+
 def login(proj):
     """A computer with no token at all: /lumid:login, refused once and then approved."""
     seen, stop = [], threading.Event()
@@ -669,7 +681,7 @@ def login(proj):
         while not stop.is_set():
             for p in Path("/proc").glob("[0-9]*/cmdline"):
                 try:
-                    if TOKEN.encode() in (line := p.read_bytes()) and b"fake/server.py" not in line:
+                    if TOKEN.encode() in (line := p.read_bytes()) and b"fake/server.py" not in line and b"plugin\0install" not in line:  # those are the tests' own
                         seen.append(line[:80])
                 except OSError:
                     pass
@@ -690,16 +702,20 @@ def login(proj):
     check("refused: it says so", a.shows("You refused this sign-in", 15))
     settings = S / "cfg/settings.json"
     before = settings.read_text()
+    was = from_github()
+    time.sleep(2)
 
     a.say("/lumid:login"), a.choose("Sign in, and set up git")
     a.shows("must show the code BCDF-GHJL", 10)
     ctl("mode", down=True), time.sleep(3), ctl("mode", down=False)
     ctl("login", code="BCDF-GHJL", state="approved")
     check("approved, after Lumid was away for a moment: signed in", a.shows("Signed in to Lumid", 40), a.screen()[-900:])
+    check("then it asks whether it may keep itself up to date", a.choose("Keep the Lumid plugin up to date by itself"), a.screen()[-1200:])
+    check("yes: said, and one setting changed", a.shows("now updates itself", 10) and json.loads(settings.read_text())["extraKnownMarketplaces"]["lumid"] == {**was["extraKnownMarketplaces"]["lumid"], "autoUpdate": True}, settings.read_text())
     on = wait(lambda: list(ctl("state")["terminals"].values()), 40)
     check("this same terminal is connected, with nothing typed", bool(on), a.screen()[-900:])
     a.say("/lumid:sessions")
-    check("the commands work", a.shows("No sessions yet|Switch with", 20), a.screen()[-900:])
+    check("the commands work", a.shows("No sessions yet|Switch with", 20) and "up to date by itself" not in a.screen(), a.screen()[-900:])
     b = Term("b", proj)
     check("the next Claude Code is connected too", bool(wait(lambda: len(ctl("state")["terminals"]) == 2, 40)))
 
@@ -794,6 +810,15 @@ def later(proj):
         time.sleep(2)
     ids = re.findall(r"- \{id: (\S+),", notes("laptop"))
     check("both conversations are in the header", len(set(ids)) == 3, str(len(ids)))
+
+    # Signed in before the plugin could ask about updates: the next command asks, once, and then does its work.
+    from_github(), time.sleep(2)
+    before = (S / "cfg/settings.json").read_text()
+    e.say("/lumid:sessions")
+    check("a command asks first about updates, and No changes nothing", e.choose("Keep the Lumid plugin up to date by itself", down=1) and e.shows("does not update itself", 10) and (S / "cfg/settings.json").read_text() == before, e.screen()[-1200:])
+    check("then the command does its work", e.shows("Switch with /lumid:sessions", 15), e.screen()[-900:])
+    d.say("/lumid:sessions")
+    check("another terminal does not ask again", d.shows("Switch with /lumid:sessions", 15) and "up to date by itself" not in d.screen(), d.screen()[-900:])
 
     # Exit without time for a summary: the next start in the folder writes it.
     d.say("foxtrot was said last"), d.shows("FAKE REPLY"), time.sleep(1.5)
