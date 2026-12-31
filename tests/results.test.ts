@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 import { emptyNotes } from '../hooks/lib/notes'
-import { measured, noted, shipped, short } from '../hooks/lib/results'
+import { checked, measured, noted, shipped, short } from '../hooks/lib/results'
 
 const state = { baseline: 'current', higher_is_better: true, verdict: 'no separable winner', variants: { current: { mean: 227812.5, n: 8 }, scored: { mean: 520000, n: 4 }, plain: { mean: null, n: 0 } } }
 
@@ -26,6 +26,11 @@ describe('results', () => {
     const work = { work: { a: { prs: [{ repo: 'o/r', number: 7, state: 'merged', checks: 'passing', delivery: { state: 'done' } }], preview_url: null }, b: { prs: [{ repo: 'o/x', number: 8, state: 'open', checks: 'failing' }] } } }
     expect(shipped(work, 'a')).toEqual(['Pull requests', '  o/r #7  merged, checks passing, delivery done'])
     expect(shipped(null, 'a')).toEqual([])
+  })
+  test('the last check', () => {
+    expect(checked(null)).toEqual([])
+    expect(checked({ commit: 'ab'.repeat(20), branch: 'fix/x', at: '2026-12-31T10:32:05Z', results: [{ name: 'unit', status: 'passed', seconds: 27.4 }, { name: 'types', status: 'not run', seconds: 0 }] }))
+      .toEqual(['Last check, of commit abababab on fix/x, 2026-12-31 10:32 UTC', '  unit   passed  27s', '  types  did not run  0s'])
   })
   test('notes: empty sections are left out, long ones keep the latest work', () => {
     const n = emptyNotes('a', 'b')

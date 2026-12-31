@@ -1,5 +1,6 @@
 // /lumid:results: how a session stands and what came out of it, and the same for an experiment of any of your apps.
-import { SECTIONS, type Notes } from './notes'
+import { duration } from './check'
+import { SECTIONS, type LastCheck, type Notes } from './notes'
 import { plain } from './refs'
 
 type Rec = Record<string, unknown>
@@ -45,6 +46,16 @@ export function shipped(answer: unknown, id: string): string[] {
   })
   const preview = plain(w.preview_url, 300)
   return [...(prs.length > 0 ? ['Pull requests', ...prs.slice(-8)] : []), ...(preview === '' ? [] : [`Preview: ${preview}`])]
+}
+
+/** How the last check ended. */
+export function checked(c: LastCheck | null): string[] {
+  if (c === null) return []
+  const wide = Math.max(...c.results.map(r => r.name.length))
+  return [
+    `Last check, of commit ${c.commit.slice(0, 8)}${c.branch === '' ? '' : ` on ${plain(c.branch, 100)}`}, ${plain(c.at, 16).replace('T', ' ')} UTC`,
+    ...c.results.map(r => `  ${plain(r.name, 40).padEnd(wide)}  ${{ passed: 'passed', failed: 'FAILED', 'not run': 'did not run' }[r.status]}  ${duration(r.seconds)}`),
+  ]
 }
 
 /** The notes of a session, section by section. Empty sections are left out. */

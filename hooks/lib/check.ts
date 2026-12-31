@@ -1,13 +1,15 @@
 // /lumid:check: every check of `.lumid.json` in a sandbox of its own, all at once. Each sandbox is killed whatever happens,
 // and has a time limit of its own at Lumid, in case this machine cannot.
 import type { Host } from './host'
+import type { LastCheck } from './notes'
 import type { Tree } from './pack'
-import { sentWords, unpack } from './pack'
+import { sentWords } from './pack'
 import type { Step } from './recipe'
 import { REPO_DIR } from './recipe'
 import { SandboxError, uploadSeconds } from './sandbox'
 import type { Sandboxes } from './sandbox'
 import { clean, SecretError } from './secrets'
+import { Share } from './share'
 
 export type Result = { name: string; status: 'passed' | 'failed' | 'stopped' | 'not run'; why: string; tail: string; seconds: number }
 
@@ -35,14 +37,15 @@ export class Check {
   private left = 0
   /** Seconds that sending the commit may take, on top of the checks' own time. */
   private uploading = 0
+  private share: Share | null = null
 
   constructor(readonly host: Host, readonly boxes: Sandboxes, readonly tree: Tree, readonly steps: readonly Step[]) {}
 
-  stop(): void { this.isStopped = true }
+  stop(): void { this.isStopped = true; this.share?.stop() }
 
   /** At exit: ask for all of them at once and do not wait long. */
   async abandon(timeoutMs: number): Promise<void> {
-    this.isStopped = true
+    this.stop()
     await Promise.allSettled([...this.live].map(id => this.boxes.kill(id, 1, timeoutMs)))
   }
 
@@ -50,18 +53,20 @@ export class Check {
 
   async run(pieces: readonly string[], onProgress: () => Promise<void>): Promise<void> {
     this.uploading = uploadSeconds(pieces.length * this.steps.length)
+    const share = this.share = new Share(this.boxes, pieces, this.steps.length, () => this.isStopped)
     await Promise.all(this.steps.map(async (s, i) => {
-      const r = await this.one(s, i, pieces)
+      const r = await this.one(s, i, share)
       this.results.push(r)
       await onProgress().catch(() => {})
     }))
   }
 
-  private async one(s: Step, index: number, pieces: readonly string[]): Promise<Result> {
+  private async one(s: Step, index: number, share: Share): Promise<Result> {
     const { host, boxes } = this
     const began = await host.clock.now()
     const end = async (status: Result['status'], why = '', tail = ''): Promise<Result> => ({ name: s.name, status, why, tail, seconds: ((await host.clock.now()) - began) / 1_000 })
     let id = ''
+    let isCounted = false // whether the share knows that this one needs it no more
     let result: Result
     try {
       id = await boxes.create({
@@ -69,7 +74,8 @@ export class Check {
         metadata: { made_by: 'lumid-claude-plugin', lumid_run: `${this.runId}-${index}`, check: s.name },
       })
       this.live.add(id)
-      if (!this.isStopped) await unpack(boxes, id, pieces, () => this.isStopped)
+      isCounted = true
+      await share.into(id)
       if (this.isStopped) result = await end('stopped')
       else {
         // Docker answers only root in the Docker template.
@@ -97,6 +103,8 @@ export class Check {
     } catch (error) {
       result = this.isStopped ? await end('stopped') : await end('not run', error instanceof SandboxError ? error.message : 'something went wrong in the plugin')
     }
+    if (!isCounted) share.without()
+    if (!this.isStopped) await share.leave(id)
     await this.remove(id, index)
     return result
   }
@@ -110,8 +118,16 @@ export class Check {
     } catch { this.left = Math.max(this.left, (this.steps[index]?.minutes ?? 0) + 3 + Math.ceil(this.uploading / 60)) }
   }
 
+  private get order(): Result[] { return this.steps.map(s => this.results.find(r => r.name === s.name)).filter(r => r !== undefined) }
+
+  /** What the notes keep of it: names and how each ended, and none of the output. Null when it did not run to its end. */
+  last(at: string): LastCheck | null {
+    const results = this.order.flatMap(({ name, status, seconds }) => (status === 'stopped' ? [] : [{ name, status, seconds }]))
+    return results.length > 0 && results.length === this.steps.length ? { commit: this.tree.head, branch: this.tree.branch, at, results } : null
+  }
+
   report(): string {
-    const order = this.steps.map(s => this.results.find(r => r.name === s.name)).filter(r => r !== undefined)
+    const { order } = this
     const bad = order.filter(r => r.status !== 'passed').length
     const at = `${this.tree.head.slice(0, 8)}${this.tree.branch === '' ? '' : ` on ${this.tree.branch}`}`
     const isStopped = order.some(r => r.status === 'stopped')

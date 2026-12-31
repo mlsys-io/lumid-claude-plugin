@@ -461,7 +461,7 @@ def cloud(proj, b_id):
     a.say(f"kilo was said here, {PLANTED[2]}"), a.shows("FAKE REPLY"), time.sleep(1.5)
     a.say("/lumid:sessions send ASKME to go on")
     want = [r"The whole conversation \([\d.]+ MB\)", r"CAREFUL: \d+ places? in it", r"branch fix/x, commit \w{8}.* 2 files not in a commit", r"CAREFUL: these 2 files look.*fixture.txt, untracked.txt",
-            r"1 note; 1 more that look", r"it asks before it changes files or runs commands, as here", r"runs every command by itself, and nobody checks them", r"Lumid's admins can read it"]
+            r"1 note; 1 more that look", r"it asks before it changes files or runs commands, as here", r"runs every command by itself, and nobody checks them", r"Lumid's admins can read it", r"Who answers there: DeepSeek, an open model that Lumid runs, not Claude"]
     a.shows("Move bravo to the cloud"), a.shows("Send it", 5)
     flat = re.sub(r"[\s│]+", " ", a.screen())
     missing = [w for w in want if not re.search(w, flat)]
@@ -481,6 +481,7 @@ def cloud(proj, b_id):
     check("nor is the note with a key", sorted(p.name for p in box.glob(".claude/projects/*/memory/*")) == ["MEMORY.md"])
     everything = b"".join(p.read_bytes() for p in box.rglob("*") if p.is_file() and not p.is_symlink())
     state = ctl("state")
+    check("an ordinary user's session asks for Sonnet, which Lumid does not refuse", json.loads((box / ".lumid-cloud/job.json").read_text())["model"] == "sonnet")
     check("only the session's own token is there", TOKEN.encode() not in everything and state["cloud_token"].encode() in everything and PLANTED[1].encode() not in everything)
     asked = state["boxes"][k]["asked"]
     check("the sandbox sleeps at its time and is kept for a week", asked["auto_pause"] is True and asked["paused_retention_s"] == 604800 and 28000 < state["boxes"][k]["timeout"] <= 28800)
@@ -517,7 +518,9 @@ def cloud_again(proj, b_id):
     g = lambda *a, d=proj: sh("git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", *a).strip()
     a = Term("a", proj, "--permission-mode", "auto")  # no turn yet, so the conversation's file does not know it
     a.terminal(), a.say("/lumid:sessions bravo"), a.shows("BRAVO answer"), time.sleep(1.5)
+    ctl("mode", role="admin")
     a.say("/lumid:sessions send")
+    check("an admin's session keeps its Claude model", a.shows(r"Who answers there: (?!DeepSeek|Lumid did)", 15), a.screen()[-1800:])
     check("it names the permission mode of now", a.shows(r"it edits files by itself and asks before commands \(auto mode does not", 15), a.screen()[-1800:])
     a.choose("Move bravo to the cloud"), a.shows("bravo goes on in the cloud", 60)
     _, box = box_of()
@@ -768,6 +771,7 @@ def sandboxes(a, proj):
     check("changed commands are asked about again", a.choose("Run these checks in 2 Lumid sandboxes"))
     check("one of two fails, with its last lines and without the secret", a.shows("1 of 2 did not pass", 40) and a.shows(r"FAIL +leaky .*exit code 3") and a.shows(r"(?m)LAST WORDS\s*$") and PLANTED[0] not in a.screen() and "\ufffd" not in a.screen(), a.screen()[-900:])
     check("both sandboxes are gone", len(boxes()) == 3 and not live())
+    check("the notes keep how it ended, and none of its output", bool(wait(lambda: re.search(r"last_check: .*name: tests, status: passed.*name: leaky, status: failed", notes("fix-the-mcp-memory") or ""), 15)) and "LAST WORDS" not in notes("fix-the-mcp-memory"), notes("fix-the-mcp-memory"))
     a.say("/lumid:check"), wait(lambda: len(boxes()) == 5, 15)
     check("the same commands are not asked about twice", len(boxes()) == 5)
     wait(lambda: not live(), 30), time.sleep(1)

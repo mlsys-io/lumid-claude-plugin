@@ -6,12 +6,12 @@ import { GitError, readRepo, Workspace } from './git'
 import { GitHub, githubRepo } from './github'
 import type { PrInfo } from './github'
 import type { Host } from './host'
-import type { Notes, Row } from './notes'
+import type { LastCheck, Notes, Row } from './notes'
 import { parseNotes, parseReply, renderBody, SCHEMA, SECTIONS, SYSTEM, transcript } from './notes'
 import { isCloneUrl, isSafeBase, isSlug, lastTitle, parseRef, plain, quote, slugify } from './refs'
 import { Cloud, stateWords } from './cloud'
 import type { Session } from './cloud'
-import { measured, noted, shipped } from './results'
+import { checked, measured, noted, shipped } from './results'
 import { Runs } from './runs'
 import { Sandboxes } from './sandbox'
 import { assertClean, clean, MASK, SecretError } from './secrets'
@@ -183,6 +183,10 @@ export class Runtime {
       host, home: this.home, boxes,
       owners: () => (this.binding === null ? [this.sessionId] : [this.binding.ref, this.sessionId]),
       ask: (question, options) => this.ask(question, options),
+      keeper: () => {
+        const { binding } = this // the terminal may be on another session when the check ends
+        return binding === null ? null : last => this.keepCheck(binding, last)
+      },
       changed: () => {
         if ((this.runs?.previewAt ?? 0) > this.prsAsOf) this.prsDue = 0 // one time stands for both, so both are read again
         return this.draw()
@@ -533,6 +537,16 @@ export class Runtime {
     return this.saving
   }
 
+  /** So that Studio and another computer can say how the last check ended. Never throws: the terminal has told it already. */
+  private keepCheck(binding: Binding, last: LastCheck): Promise<void> {
+    this.saving = this.saving.then(async () => {
+      const ws = this.space(binding)
+      const base = await ws.readNotes(binding.experiment, await ws.fetch(), binding.workflow)
+      await ws.saveNotes({ ...base, last_check: last, updated_at: last.at }, base)
+    }).catch(error => { this.host.log(`check not saved: ${error instanceof Error ? error.message : 'unknown'}`, 'debug') })
+    return this.saving
+  }
+
   private async write(snap: Snapshot, withModel: boolean, timeoutMs?: number): Promise<boolean> {
     const ws = this.space(snap.binding)
     const { experiment, workflow } = snap.binding
@@ -727,7 +741,7 @@ export class Runtime {
     const numbers = measured(e)
     const body = [
       ...(isSession || question === '' || question === title ? [] : [question]),
-      ...(notes === null ? [] : noted(notes)),
+      ...(notes === null ? [] : [...noted(notes), ...checked(notes.last_check)]),
       ...shipped(work, ref.id),
       ...(numbers !== '' ? [numbers] : isSession ? [] : ['No results yet.']),
     ]

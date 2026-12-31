@@ -85,6 +85,8 @@ What runs is in `.lumid.json` at the top of the repository. When there is none, 
 - Without `docker` you get Python, Node, uv, git, make and gcc. With it you get Docker, Compose, git and Python, and the command runs as root.
 - The files are in `/home/user/repo`, without the `.git` folder. Files marked `export-ignore` are left out, as in every `git archive`. 52 MB packed is the most.
 - `"skip": ["docs/images"]`, next to `check`, leaves out files or folders that the commands do not need. That is faster, and fits a larger repository. The names are plain paths from the top of the repository, not patterns. The command says how many files it left out.
+- A larger commit is uploaded once. The other sandboxes fetch it from the first, encrypted with a key made for that one check.
+- For a Lumid session, the notes keep how the last check ended: the commit, and each check's name, result and time. Studio and `/lumid:results` show it. The output is not kept there.
 - You are shown the commands and what is sent, and asked, once for each repository and all its worktrees. You are asked again when a command changes, or
   when another file looks like it holds a secret. Such files are named. Nothing is taken out of your code, so look at that list.
 - Sandboxes are stopped when a check ends, fails, is stopped, or when you leave Claude Code. If your machine is cut off, Lumid stops them after the check's
@@ -135,9 +137,10 @@ words it is told to continue with the next steps. Leave the computer on until th
 - Claude's memory of the project. Notes that look like holding a key stay here.
 
 Your logins, settings, MCP servers, background commands and the output files of earlier subagents stay here. The only login in the sandbox is made for that one
-session: it can use Claude through Lumid and nothing else, and ends with the session. Claude there cannot push. Submodules and Git LFS files are not sent, only their references.
+session: it can use the model through Lumid and nothing else, and ends with the session. Claude there cannot push. Submodules and Git LFS files are not sent, only their references.
 Lumid keeps a record of what runs in the sandbox and of what Claude is asked and answers there, for 30 days unless you changed that. You and Lumid's admins can read it.
 
+- **Who answers there:** for Lumid admins, the Claude model you use here. For everybody else it is DeepSeek, an open model that Lumid runs, and not Claude: Lumid gives real Claude models to its admins only. It is slower, and weaker at hard work. The question says which one it will be.
 - **Permissions** are as they were here, but auto mode does not work there: Claude then edits files by itself and asks before commands. Nobody answers for you: when Claude has a question, the session waits until you bring it back.
 - **Or without asking:** the question also offers `Send it, and run commands without asking`. Then Claude there changes files and runs every command by itself, so it can finish while you are away, and nobody checks the commands first. It has your code, the conversation and the internet, but none of your logins. It is never chosen for you, counts for that one time, and the session has its usual permissions again when it is back. It is not offered where your organization's settings forbid it.
 - **Time:** at most 8 hours. Claude ends two minutes before that, and the sandbox then sleeps for a week with everything in it. When Claude is done or waits and
@@ -163,6 +166,7 @@ for that repository, **and by `/lumid:sessions send`**, which asks every time an
 | The project folder's full path | With the line above, but only while the terminal is tied to a Lumid session | lum.id, kept 150 seconds |
 | Pull request numbers, addresses, state and checks | With the line above, for sessions tied to Lumid | lum.id, kept 30 days |
 | The notes: goal, decisions, done, next, open questions; and the session id, machine, folder, repository addresses without logins, branches and commit ids | Before a compaction, before leaving a session, and at most every 10 minutes when something changed | A branch `cc/<session>` of your own app on xp.io |
+| How the last `/lumid:check` ended: commit, branch, time, and each check's name, result and seconds | When a check ends, for sessions tied to Lumid | The same notes |
 | The title you give a new session | `/lumid:new` | Your own app on xp.io |
 | **Your code: every file of the last commit**, and the commands from `.lumid.json` | `/lumid:check` and `/lumid:preview` | Sandboxes at Lumid. The files are gone when a sandbox stops. As for every sandbox, Lumid keeps a record of what ran, with its output, for 30 days unless you changed that; you and Lumid's admins can read it |
 | The commit's first 8 characters and the names of the checks, as labels on the sandbox | With the line above | Lumid's list of your sandboxes |
