@@ -53,6 +53,7 @@ To update by hand: `/plugin`, **Marketplaces**, **lumid**, **Update marketplace*
 | `/lumid:sessions` | Lists your sessions. Add a number or name to switch to one. If it is open in another terminal, it can be moved here |
 | `/lumid:results [number or name]` | Shows what a session has achieved: its notes, pull requests and results. Without a name, the session of this terminal. `/lumid:results <app>/<experiment>` shows the numbers of an experiment in any of your apps |
 | `/lumid:sessions send [what to do]` | Lets this session go on in a Lumid sandbox, after asking, so that you can turn your computer off. `/lumid:sessions <name>` brings it back |
+| `/lumid:clone <number or name> [folder]` | Goes on here with a session of another computer, after asking: gets its branch and its notes, in a new conversation |
 | `/lumid:new <title> [--area <area>]` | Creates a session, after asking. With its own git worktree, which this terminal then moves to, or for this terminal as it is |
 | `/lumid:done` | Merges the notes to `main` and marks the session as concluded, after asking. Your code stays as it is |
 | `/lumid:report <text>` | Shows you exactly what will be sent, then sends it to Lumid as a problem report |
@@ -111,7 +112,7 @@ Studio sends this plugin a reference such as `experiment:workspace/fix-login` an
 your token, waits until the current turn ends (press `0` in an empty prompt, or click Cancel, to stop it), saves the notes of the session you are in,
 and opens the other one. It never runs text or a command that came with a request.
 
-It opens a session only when that session was saved on this machine. Otherwise it prints the command you can run yourself.
+It opens a session only when a conversation of it was saved on this machine. Otherwise it names the command for that, `/lumid:clone`.
 
 **When the session belongs to another folder**, this terminal moves there first, as if you had typed `/cd`, so you need no command. Claude Code
 asks you about a folder it has not worked in; say no and you stay where you were, in the conversation you had. The new folder's settings, hooks and
@@ -124,6 +125,18 @@ then the session opens here. Both terminals show this with Cancel until it happe
 you had half typed there stays there. The two
 terminals talk through the plugin's own storage on your machine; Lumid is not told. A terminal that does not answer within ten seconds, for example with a
 version of this plugin before 0.5.0, keeps its session.
+
+## Going on with a session on another computer
+
+`/lumid:clone fix-login`, or its number in `/lumid:sessions`, goes on here with a session you had on another computer. It says what it will do, and asks. Then
+it gets the session's branch with your own git login: in a new clone (next to the repository you are in, or inside the folder you are in when it is none), in a worktree `<repository>-wt-<session>` when you have
+that repository already, or in the folder you name. Folders that exist are not written over. The terminal moves there and starts a new conversation, in which Claude
+gets the saved notes. The conversation you leave stays saved.
+
+**What does not come along:** the conversation itself, since it was never sent to Lumid; commits that were not pushed; and changes that were not committed. When
+the last commit is missing, it says so. To take a whole conversation with you, use `/lumid:sessions send` instead, or go back to the first computer.
+
+When you had the session on this computer before, `/lumid:sessions fix-login` opens that conversation, and says where the work went on after it.
 
 ## Letting a session go on in the cloud
 
@@ -209,7 +222,7 @@ line above the prompt says so. It cannot recognise every secret, for example an 
 ```
 claude plugin validate .
 claude plugin test .
-python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --cloud, --cloud-again, --cloud-trouble, which can run at the same time
+python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --cloud, --cloud-again, --cloud-trouble, which can run at the same time
 ```
 
 The last one runs the real Claude Code in tmux with a throwaway home, config and token, against the small servers in `tests/fake`. It makes no real

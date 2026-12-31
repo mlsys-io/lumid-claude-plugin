@@ -409,6 +409,8 @@ class Handler(BaseHTTPRequestHandler):
             planted = "sk-" + "ant-api03-" + "Zz9Yy8Xx7Ww6Vv5Uu4"
             text = json.dumps({"goal": ["Test goal"], "decisions": [], "done": list(dict.fromkeys([*kept, *said]))[-8:], "next": [f"Use {planted} later"], "open_questions": []})
         else:
+            with LOCK, open(ROOT / "chat.log", "a") as f:
+                f.write(json.dumps(q["messages"]) + "\n")
             slow = any("SLOW" in json.dumps(m) for m in q["messages"][-3:]) and "FAKE" not in json.dumps(q["messages"][-1])
             text = "slow " * 40 if slow else "FAKE REPLY"
         said = json.dumps(q["messages"])

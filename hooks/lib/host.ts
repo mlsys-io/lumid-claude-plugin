@@ -44,6 +44,8 @@ export type Host = {
     /** Leaves the conversation, which stays saved, for an empty one. */
     clear(): Promise<{ id?: string | undefined; skip?: string | undefined }>
     load(id: string): Promise<{ id?: string | undefined; skip?: string | undefined }>
+    /** Leaves the conversation for a new one, in which Claude is told this with the first prompt. */
+    begin(note: string): Promise<{ id?: string | undefined; skip?: string | undefined }>
   }
   /** What decides whether Claude Code updates this plugin by itself. */
   updates: {
