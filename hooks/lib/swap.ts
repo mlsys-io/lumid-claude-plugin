@@ -11,6 +11,8 @@ export type Target = { ref: string; app: string; experiment: string; sessionId: 
   holder: Running | null
   /** It is in the cloud. */
   isAway: boolean
+  /** To be said once it is open. */
+  news: string
 }
 
 export type SwapDeps = {
@@ -26,6 +28,8 @@ export type SwapDeps = {
   ask(question: string, options: string[]): Promise<string>
   /** Has the other terminal let go of the conversation. */
   take(sessionId: string, isStopped: () => boolean): Promise<Taken>
+  /** The newest conversation of an experiment that was held on this machine, when it is saved here. `since`: where it went on after that. */
+  mine(experiment: string): Promise<{ sessionId: string; projectDir: string; since: string } | null>
   /** Is the conversation in the cloud? */
   away(sessionId: string): Promise<'no' | 'ours' | 'theirs'>
   /** Brings it back from there, after asking. Answers the conversation to open: the same one, unless it went on here too. */
@@ -61,26 +65,33 @@ export async function plan(refText: unknown, d: SwapDeps): Promise<Outcome | Tar
     : `Run: git clone ${quote(cloneUrl)} && cd ${quote(app)} && git switch ${checkout.kind === 'sha' ? '--detach ' : ''}${quote(branch)} && claude "/mcp__lumid__open ${ref.text}"`
 
   if (!isUuid(a.session_id)) return refused(`It has no saved Claude Code session yet. ${elsewhere}`)
-  const id = a.session_id
+  let id = a.session_id
   const here = await d.here()
   const isAway = (await d.away(id)) !== 'no'
+  const machine = plain(a.machine, 100)
+  const canClone = ref.kind === 'experiment' && cloneUrl !== ''
+  let folder = a.project_dir
+  let news = ''
+  if (machine !== '' && machine !== d.machine && !isAway) {
+    const mine = canClone ? await d.mine(ref.id).catch(() => null) : null
+    if (mine === null) return refused(`It was last used on ${machine}. ${canClone ? `To go on with it here, type: /lumid:clone ${ref.id}` : elsewhere}`)
+    ;({ sessionId: id, projectDir: folder } = mine)
+    news = `This is the conversation of this computer. The work went on after it on ${mine.since}: /lumid:results shows you and Claude the notes, and git pull brings the code that was pushed.`
+  }
   if (id === here.sessionId) {
     return isAway ? refused(`It is in the cloud, and this terminal shows it as it was before. Type /clear, then /lumid:sessions ${ref.id}`) : { status: 'done', reason: 'It is already open here.' }
   }
-
-  const machine = plain(a.machine, 100)
-  if (machine !== '' && machine !== d.machine && !isAway) return refused(`It was last used on ${machine}. ${elsewhere}`)
 
   let running: Running[]
   try { running = await d.running() } catch { return refused('Could not check whether it is already open in another terminal, so nothing was opened.') }
   const holder = running.find(r => r.sessionId === id) ?? null
   if (holder?.kind === 'background') return refused(`It is running in the background. Run: claude attach ${quote(holder.id || id)}`)
 
-  const dir = typeof a.project_dir === 'string' && a.project_dir.startsWith('/') && plain(a.project_dir, 1000) === a.project_dir ? a.project_dir : ''
-  const target: Target = { holder, isAway, ref: ref.text, app, experiment: ref.kind === 'experiment' ? ref.id : '', sessionId: id, projectDir: dir, cloneUrl }
+  const dir = typeof folder === 'string' && folder.startsWith('/') && plain(folder, 1000) === folder ? folder : ''
+  const target: Target = { holder, isAway, ref: ref.text, app, experiment: ref.kind === 'experiment' ? ref.id : '', sessionId: id, projectDir: dir, cloneUrl, news }
   if (isAway) return target
   if (dir === '') return refused(`It belongs to another folder. Run: claude --resume ${id}`)
-  if (dir !== here.root && !(await d.isFolder(dir))) return refused(`Its folder ${quote(dir)} is not on this machine any more. ${elsewhere}`)
+  if (dir !== here.root && !(await d.isFolder(dir))) return refused(`Its folder ${quote(dir)} is not on this machine any more. ${canClone ? `To go on with it in a new folder, type: /lumid:clone ${ref.id}` : elsewhere}`)
   return target
 }
 
@@ -195,7 +206,7 @@ export class Swapper {
         return refused('Claude Code could not open it.')
       }
       await d.opened({ ...target, sessionId: opens || target.sessionId })
-      return { status: 'done', reason: '' }
+      return { status: 'done', reason: target.news }
     }
   }
   /**

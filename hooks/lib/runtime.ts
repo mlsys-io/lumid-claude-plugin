@@ -6,12 +6,14 @@ import { GitError, readRepo, Workspace } from './git'
 import { GitHub, githubRepo } from './github'
 import type { PrInfo } from './github'
 import type { Host } from './host'
-import type { Notes, Row } from './notes'
+import type { LastCheck, Notes, Row, SessionRow } from './notes'
 import { parseNotes, parseReply, renderBody, SCHEMA, SECTIONS, SYSTEM, transcript } from './notes'
 import { isCloneUrl, isSafeBase, isSlug, lastTitle, parseRef, plain, quote, slugify } from './refs'
-import { Cloud, stateWords } from './cloud'
+import { briefing, Cloner, repoName, repositories } from './clone'
+import type { Code } from './clone'
+import { Cloud, projectKey, stateWords } from './cloud'
 import type { Session } from './cloud'
-import { measured, noted, shipped } from './results'
+import { checked, measured, noted, shipped } from './results'
 import { Runs } from './runs'
 import { Sandboxes } from './sandbox'
 import { assertClean, clean, MASK, SecretError } from './secrets'
@@ -80,6 +82,9 @@ export class Runtime {
   private listed: string[] = []
   private shown = ''
   private isKeeping = false
+  /** The session that /lumid:clone is getting. */
+  private cloning: string | null = null
+  private isCloneStopped = false
 
   constructor(readonly host: Host, readonly settings: Settings, private readonly show: (view: View) => Promise<void>) {
     this.updates = new Updates(host)
@@ -97,6 +102,12 @@ export class Runtime {
       clear: () => host.session.clear(),
       cd: dir => host.slash('cd', dir),
       isFolder: path => host.fs.exists(path),
+      mine: async id => {
+        const notes = await this.savedNotes(id)
+        const row = notes === null ? undefined : await this.heldHere(notes)
+        const last = notes?.claude_sessions[0]
+        return row && last ? { sessionId: row.id, projectDir: row.project_dir, since: `${plain(last.machine, 60)}, until ${plain(last.last_used, 16).replace('T', ' ')} UTC` } : null
+      },
       away: id => this.cloud?.away(id) ?? Promise.resolve('no' as const),
       bring: (id, isStopped, moving) => {
         if (this.cloud === null) throw new ApiError(0)
@@ -143,6 +154,7 @@ export class Runtime {
     this.swapper.cancel()
     this.giver.cancel()
     this.cloud?.cancel()
+    this.isCloneStopped = true
   }
 
   // ---- start
@@ -183,6 +195,10 @@ export class Runtime {
       host, home: this.home, boxes,
       owners: () => (this.binding === null ? [this.sessionId] : [this.binding.ref, this.sessionId]),
       ask: (question, options) => this.ask(question, options),
+      keeper: () => {
+        const { binding } = this // the terminal may be on another session when the check ends
+        return binding === null ? null : last => this.keepCheck(binding, last)
+      },
       changed: () => {
         if ((this.runs?.previewAt ?? 0) > this.prsAsOf) this.prsDue = 0 // one time stands for both, so both are read again
         return this.draw()
@@ -519,7 +535,9 @@ export class Runtime {
     if (withModel) this.isDirty = false
     this.saving = this.saving.then(async () => {
       try {
-        const isSummed = await this.write(snap, withModel, timeoutMs)
+        // The first save comes before the first look at the folders, and for a short session it is the only one.
+        const repo = snap.repos.length > 0 ? null : await readRepo(this.host, snap.root)
+        const isSummed = await this.write(repo === null ? snap : { ...snap, repos: [repo] }, withModel, timeoutMs)
         if (withModel && !isSummed && snap.sessionId === this.sessionId) this.isDirty = true
         this.saveProblem = ''
       } catch (error) {
@@ -530,6 +548,16 @@ export class Runtime {
       }
       if (withModel) this.lastSummary = await this.host.clock.now()
     }).catch(() => {})
+    return this.saving
+  }
+
+  /** So that Studio and another computer can say how the last check ended. Never throws: the terminal has told it already. */
+  private keepCheck(binding: Binding, last: LastCheck): Promise<void> {
+    this.saving = this.saving.then(async () => {
+      const ws = this.space(binding)
+      const base = await ws.readNotes(binding.experiment, await ws.fetch(), binding.workflow)
+      await ws.saveNotes({ ...base, last_check: last, updated_at: last.at }, base)
+    }).catch(error => { this.host.log(`check not saved: ${error instanceof Error ? error.message : 'unknown'}`, 'debug') })
     return this.saving
   }
 
@@ -655,6 +683,7 @@ export class Runtime {
     try {
       if (name === 'sessions') return await this.sessions(args.trim())
       if (name === 'results') return await this.results(args.trim())
+      if (name === 'clone') return await this.clone(args.trim())
       if (name === 'new') return await this.create(args.trim())
       if (name === 'done') return await this.done()
       if (name === 'report') return await this.report(args.trim())
@@ -701,6 +730,7 @@ export class Runtime {
         return `${i + 1}. ${n.experiment}  ${plain(n.updated_at, 16).replace('T', ' ')}  ${where}`
       }),
       'Switch with /lumid:sessions <number or name>. See what one achieved with /lumid:results <number or name>. Let this one go on in the cloud with /lumid:sessions send.',
+      ...(rows.some(n => n.claude_sessions.length > 0 && !n.claude_sessions.some(c => c.machine === this.machine)) ? ['One from another computer goes on here with /lumid:clone <number or name>.'] : []),
     ].join('\n')
   }
 
@@ -727,7 +757,7 @@ export class Runtime {
     const numbers = measured(e)
     const body = [
       ...(isSession || question === '' || question === title ? [] : [question]),
-      ...(notes === null ? [] : noted(notes)),
+      ...(notes === null ? [] : [...noted(notes), ...checked(notes.last_check)]),
       ...shipped(work, ref.id),
       ...(numbers !== '' ? [numbers] : isSession ? [] : ['No results yet.']),
     ]
@@ -748,6 +778,101 @@ export class Runtime {
       if (source !== null) try { return parseNotes(source) } catch { return null }
     }
     return null
+  }
+
+  /** The newest conversation of a session that was held on this machine and is still saved here. */
+  private async heldHere(notes: Notes): Promise<SessionRow | undefined> {
+    const projects = (await this.host.session.transcriptPath()).replace(/\/[^/]+\/[^/]+$/, '')
+    for (const row of notes.claude_sessions) {
+      if (row.machine === this.machine && await this.host.fs.exists(`${projects}/${projectKey(row.project_dir)}/${row.id}.jsonl`)) return row
+    }
+    return undefined
+  }
+
+  /** `/lumid:clone <session> [folder]`: goes on here with a session of another computer, in a new conversation. */
+  private async clone(args: string): Promise<string> {
+    const { host } = this
+    const [, pick = '', named = ''] = /^(\S+)(?:\s+(.+))?$/.exec(args) ?? []
+    if (pick === '') return 'Name the session: /lumid:clone <number or name> [folder]. /lumid:sessions lists them.'
+    if (this.cloning !== null) return `Still getting ${this.cloning}. Press 0 in an empty prompt to cancel.`
+    const id = /^\d+$/.test(pick) ? this.listed[Number(pick) - 1] : pick
+    if (id === undefined) return 'There is no session with that number. Run /lumid:sessions to see the list.'
+    if (!isSlug(id)) return 'That is not a session name.'
+    const app = await this.appBinding()
+    const notes = await this.savedNotes(id)
+    if (notes === null) return `There is no session "${id}" with saved notes. /lumid:sessions lists them.`
+    if (this.binding?.experiment === id) return 'It is open here already.'
+    if (await this.heldHere(notes) !== undefined) return `Its conversation is on this computer. Open it with /lumid:sessions ${id}`
+    const last = notes.claude_sessions[0]
+    const there = plain(last?.machine, 60) || 'another computer'
+    const cloud = await this.cloud?.status().catch(() => null) ?? null
+    if (cloud !== null && notes.claude_sessions.some(c => c.id === cloud.claude_session_id)) return `It is in the cloud. Bring it back on ${plain(cloud.machine, 60) || there} first: /lumid:sessions ${id}`
+    const terminals = await this.need().call('GET', '/me/terminals').then(v => (v as { terminals?: Terminal[] }).terminals ?? [], () => [] as Terminal[])
+    const open = terminals.find(t => t.ref === `experiment:${app.app}/${id}` && t.terminal_id !== this.terminalId)
+
+    const root = await host.session.root()
+    if (named !== '' && (plain(named, 1_000) !== named || named.startsWith('~') || named.split('/').includes('..'))) return 'Write the folder in full, such as /home/me/work/name.'
+    const wanted = named === '' ? '' : (named.startsWith('/') ? named : `${root}/${named}`).replace(/\/+$/, '')
+    const repos = repositories(notes)
+    let row = repos[0]
+    if (repos.length > 1) {
+      const names = repos.slice(0, 3).map(r => `${repoName(r.remote)}, branch ${r.branch}`)
+      row = repos[names.indexOf(await this.ask(`${id} worked in more than one repository. Which one do you want here?`, [...names, 'Cancel']))]
+      if (row === undefined) return 'Nothing was done.'
+    }
+    const cloner = new Cloner(host)
+    const code = row === undefined ? null : await cloner.look(row, id, root, wanted)
+    const YES = 'Go on here'
+    const what = code === null ? `No repository was saved with it, so only the notes come, and Claude starts in this folder, ${root}.`
+      : code.isThere ? `Its branch ${code.row.branch} is checked out on this computer already. This terminal moves to that folder, ${code.dir}, and pulls what is new.`
+      : `${code.base === '' ? `Its repository, ${code.row.remote}, is cloned to ${code.dir}` : `${code.dir} is made, a worktree of ${code.base}`}, on ${code.tip === '' ? `a branch ${code.row.branch}, which is not at the remote` : `the branch ${code.row.branch}, now at ${code.tip.slice(0, 8)}`}. This terminal moves there.`
+    const answer = await this.ask([
+      `Go on with ${id} on this computer? It was last used on ${there}${last ? `, ${plain(last.last_used, 16).replace('T', ' ')} UTC` : ''}.`,
+      what,
+      `Claude starts a new conversation and gets the saved notes. The conversation itself stays on ${there}, because it was never sent to Lumid.`,
+      ...(code === null ? [] : [code.tip !== '' && code.tip === code.row.head ? `The last commit saved with the notes is there. Changes on ${there} that were not committed are not.` : `Commits on ${there} that were not pushed, and changes that were not committed, do not come along.`]),
+      ...(open === undefined ? [] : [`It is open on ${plain(open.machine, 60) || there} now. What happens there from now on does not come here by itself.`]),
+      ...(this.binding === null ? [] : [`${this.binding.experiment}, which is open here, is saved first.`]),
+    ].join('\n'), [YES, 'Cancel'])
+    if (answer !== YES) return 'Nothing was done.'
+    this.cloning = id
+    this.isCloneStopped = false
+    // This command must end before the conversation can be left.
+    host.clock.after(200, () => void this.goOn(cloner, code, notes, { ref: `experiment:${app.app}/${id}`, app: app.app, experiment: id, workflow: notes.workflow, cloneUrl: app.cloneUrl }))
+    return `Getting ${id}.`
+  }
+
+  private async goOn(cloner: Cloner, code: Code | null, notes: Notes, binding: Binding): Promise<void> {
+    const { host } = this
+    const { experiment } = binding
+    const isStopped = () => this.isCloneStopped
+    let isCoded = false
+    try {
+      this.pending = code === null || code.isThere ? `Opening ${experiment}` : `Getting the code of ${experiment}`
+      await this.draw()
+      const got = code === null ? null : await cloner.get(code)
+      isCoded = code !== null && !code.isThere
+      const dir = code?.dir ?? this.root
+      const again = isCoded ? ` The code is in ${dir}. To go on there: /lumid:clone ${experiment}` : ''
+      if (isStopped() || !(await this.leave(await host.session.id(), isStopped))) { host.log(`Cancelled.${again}`); return }
+      if ((await host.session.root()) !== dir) {
+        await host.slash('cd', dir) // Claude Code asks the person about a folder it has not worked in
+        if ((await host.session.root()) !== dir) { host.log(`You stayed in this folder.${again} Your conversation from before is saved: /resume brings it back.`); return }
+      }
+      const where = code === null || got === null ? '' : `The code is in ${dir}, on the branch ${code.row.branch} at commit ${got.head.slice(0, 8)}. ${got.words}`
+      const begun = await host.session.begin(briefing(notes, where))
+      if (begun.id === undefined) { host.log(`Claude Code did not start the conversation.${again}`); return }
+      await this.bind(begun.id, binding)
+      this.sessionId = '' // the heartbeat may have been here first, before it was tied
+      await this.adopt()
+      host.log(`${experiment} goes on here${code === null ? '' : `, in ${dir}`}. Claude gets the notes with your first message.${got?.words ? ` CAREFUL: ${got.words}` : ''}`)
+    } catch (error) {
+      host.log(`${this.explain(error)}${isCoded ? ` The code is in ${code?.dir}.` : ''}`)
+    } finally {
+      this.cloning = null
+      this.pending = null
+      await this.draw().catch(() => {})
+    }
   }
 
   private async create(args: string): Promise<string> {

@@ -31,6 +31,7 @@ function setup(change: (w: World) => void = () => {}) {
     save: async () => { w.log.push('save') },
     ask: async (_q, options) => { w.log.push('ask'); return options[0] ?? '' },
     take: async () => { w.log.push('take'); return 'free' },
+    mine: async () => null,
     away: async () => 'no',
     bring: async id => { w.log.push('bring'); return { sessionId: id } },
     load: async id => { w.log.push('load'); w.sid = id; return { id } },
@@ -38,7 +39,7 @@ function setup(change: (w: World) => void = () => {}) {
     notice: async text => { w.log.push(`notice ${text}`) },
     sleep: async ms => { w.t += ms; w.onSleep(); if (w.t > 3_600_000) throw new Error('endless') },
     now: async () => w.t,
-    ...Object.fromEntries((['running', 'save', 'load', 'resolve', 'ask', 'take', 'isFolder', 'away', 'bring'] as const).filter(k => w[k]).map(k => [k, w[k]])),
+    ...Object.fromEntries((['running', 'save', 'load', 'resolve', 'ask', 'take', 'isFolder', 'away', 'bring', 'mine'] as const).filter(k => w[k]).map(k => [k, w[k]])),
   }
   return { w, swap: new Swapper(deps) }
 }
@@ -104,14 +105,27 @@ test('Claude Code refusing for a turn is tried again, other failures are not', a
 
 test('refusals name the exact command', async () => {
   const other = await outcome(w => { w.answer.machine = 'laptop' })
-  expect(other.reason).toBe('It was last used on laptop. Run: git clone https://xp.io/me/workspace.git && cd workspace && git switch cc/b && claude "/mcp__lumid__open experiment:workspace/b"')
+  expect(other.reason).toBe('It was last used on laptop. To go on with it here, type: /lumid:clone b')
   const folder = await outcome(w => { w.answer.project_dir = '/home/me/my app'; w.isFolder = async () => false })
-  expect(folder.reason).toBe("Its folder '/home/me/my app' is not on this machine any more. Run: git clone https://xp.io/me/workspace.git && cd workspace && git switch cc/b && claude \"/mcp__lumid__open experiment:workspace/b\"")
+  expect(folder.reason).toBe("Its folder '/home/me/my app' is not on this machine any more. To go on with it in a new folder, type: /lumid:clone b")
   const unknown = await outcome(w => { w.answer.project_dir = null })
   expect(unknown.reason).toBe(`It belongs to another folder. Run: claude --resume ${THERE}`)
   const row = (kind: string) => async () => [{ sessionId: THERE, kind, id: 'ab12', name: 'proj-07', pid: 7 }]
   expect((await outcome(w => { w.running = row('background') })).reason).toBe('It is running in the background. Run: claude attach ab12')
   for (const r of [other, folder, unknown]) expect(r.log).not.toContain('load')
+})
+
+test('last used elsewhere, with an older conversation here: opens that one, and says where the work went on', async () => {
+  const OWN = '00000000-0000-4000-8000-000000000004'
+  const r = await outcome(w => {
+    w.answer.machine = 'laptop'
+    w.answer.project_dir = '/on/the/laptop'
+    w.mine = async () => ({ sessionId: OWN, projectDir: '/proj', since: 'laptop, until 2026-12-29 01:00 UTC' })
+    w.load = async id => { w.log.push(`load ${id}`); w.sid = id; return { id } }
+  })
+  expect(r.status).toBe('done')
+  expect(r.log).toContain(`load ${OWN}`)
+  expect(r.reason).toContain('The work went on after it on laptop')
 })
 
 test('open in another terminal: asks, has it let go, then opens it here', async () => {

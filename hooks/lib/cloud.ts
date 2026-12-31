@@ -255,6 +255,17 @@ export class Cloud {
     return { notes, kept }
   }
 
+  /** Which model answers there. Lumid gives real Claude models to its admins only: for others it refuses Opus and Fable, and lets
+   *  DeepSeek answer what is asked of Sonnet or Haiku. So theirs is asked for as Sonnet, and the person is told who answers. */
+  private async modelThere(here: string): Promise<{ model: string; words: string }> {
+    const said = (await this.d.api().call('GET', '/user').catch(() => null)) as { data?: { role?: unknown } } | null
+    const role = said?.data?.role
+    const NOT = 'DeepSeek, an open model that Lumid runs, not Claude. Lumid gives real Claude models to its admins only. Expect it to be slower, and weaker at hard work'
+    if (role === 'admin' || role === 'super_admin') return { model: here, words: `${here === '' ? 'the usual Claude model' : here}${here === '' ? '' : ', as here'}` }
+    if (role === 'user') return { model: 'sonnet', words: NOT }
+    return { model: here, words: 'Lumid did not say which. Unless you are a Lumid admin, it is DeepSeek, an open model that Lumid runs, not Claude' }
+  }
+
   /** The model, as the end of the conversation's file has it. */
   private async lastModel(file: string, size: number): Promise<string> {
     const from = Math.max(0, size - 3_000_000)
@@ -288,7 +299,7 @@ export class Cloud {
     const { size } = await host.fs.stat(file)
     if (size > MOST_TALK) return `The conversation is ${mb(size)}; ${mb(MOST_TALK)} is the most that can be sent.`
     const snap = await this.snapshot(root)
-    const model = await this.lastModel(file, size)
+    const { model, words: who } = await this.modelThere(await this.lastModel(file, size))
     // One that is not known here is taken as the strictest.
     const mode = MODES[facts.mode] ?? 'manual'
     const keys = Number((await this.sh('grep -a -c -E -e "$2" -- "$1" || test $? = 1', file, KEYS)).trim()) || 0
@@ -306,10 +317,11 @@ export class Cloud {
       ...(snap.risky.length > 0 ? [`  CAREFUL: ${snap.risky.length === 1 ? 'this file looks' : `these ${snap.risky.length} files look`} like holding a secret, and would go too: ${snap.risky.slice(0, 6).map(f => plain(f, 80)).join(', ')}${snap.risky.length > 6 ? ', ...' : ''}`] : []),
       `  Claude's memory of this project: ${count(notes.size, 'note', 'notes')}${kept > 0 ? `; ${kept} more that look like holding a key stay here` : ''}.`,
       'Your logins, settings, MCP servers and background commands stay here. Claude there cannot push to GitHub.',
+      `Who answers there: ${who}.`,
       `Permissions there: ${MODE_WORDS[mode]}${facts.mode === 'auto' ? ' (auto mode does not work there)' : MODES[facts.mode] === undefined ? '' : ', as here'}. When it has a question, it waits for you.`,
       ...(canSkip ? [`  With "${SKIP}", Claude there changes files and runs every command by itself, and nobody checks them first. It has your code, this conversation and the internet, but none of your logins. That counts for this time only.`] : []),
       'Lumid keeps a record of what runs there and of what Claude is asked and answers, for 30 days unless you changed that. You and Lumid\'s admins can read it.',
-      `It uses your Lumid credit for the sandbox, and your Claude use on Lumid.${facts.isKnown ? '' : ' Claude Code cannot tell whether your organization has data rules, so make sure that you may send this.'}`,
+      `It uses your Lumid credit for the sandbox, and your model use on Lumid.${facts.isKnown ? '' : ' Claude Code cannot tell whether your organization has data rules, so make sure that you may send this.'}`,
     ].join('\n'), canSkip ? [SEND, SKIP, 'Cancel'] : [SEND, 'Cancel'])
     const skips = canSkip && answer === SKIP
     if (answer !== SEND && !skips) return 'Nothing was sent.'

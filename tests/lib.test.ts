@@ -148,6 +148,18 @@ updated_at: 2026-12-29T10:00:00Z
     expect(renderNotes(n)).toBe(contract.replace('            # newest first', ''))
     expect(parseNotes(renderNotes(n))).toEqual(n)
   })
+  test('the last check: written and read back, the later one wins, and one it does not understand is kept', () => {
+    const n = parseNotes(contract)
+    const check = (at: string, commit = '1'.repeat(40)) => ({ commit, branch: 'fix/#1, {x}', at, results: [{ name: 'unit tests', status: 'passed' as const, seconds: 27 }, { name: 'types', status: 'not run' as const, seconds: 0 }] })
+    const mine = { ...n, last_check: check('2026-12-31T10:00:00.000Z') }
+    expect(parseNotes(renderNotes(mine))).toEqual(mine)
+    const theirs = { ...n, last_check: check('2026-12-31T11:00:00.000Z', 'ab'.repeat(20)) }
+    expect(mergeNotes(theirs, n, mine).last_check?.commit).toBe('ab'.repeat(20))
+    expect(mergeNotes(n, n, mine).last_check?.at).toBe('2026-12-31T10:00:00.000Z')
+    const later = contract.replace('updated_at', 'last_check: {of: a later version}\nupdated_at')
+    expect(renderNotes(parseNotes(later))).toContain('last_check: {of: a later version}')
+    expect(renderNotes({ ...parseNotes(later), last_check: mine.last_check }).match(/last_check/g)).toHaveLength(1)
+  })
   test('awkward values survive, unreadable files are refused', () => {
     const n = { ...emptyNotes('a', 'b'), claude_sessions: [{ id: '5001f223-9017-41e3-b221-f17298aac3d0', machine: 'null', project_dir: `/a b/{x}, "q": #1`, last_used: '' }] }
     expect(parseNotes(renderNotes(n)).claude_sessions).toEqual(n.claude_sessions)

@@ -25,7 +25,7 @@ BARE = ROOT / "git" / "me" / "workspace.git"
 LOCK = threading.Lock()
 TERMINALS, REQUESTS, ANSWERS, WORK, FEEDBACK = {}, {}, {}, {}, []
 BOXES, JOBS = {}, {}
-MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "life": 8 * 3600}
+MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "life": 8 * 3600, "role": "user"}
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = r"[a-z0-9][a-z0-9_-]{0,62}"
 STATES = {"idle", "busy", "waiting"}
@@ -170,6 +170,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.answer(200, {"data": {"state": state, **({"token": TOKEN} if state == "approved" else {})}})
 
     def api(self, method, u, body):
+        if u.path == "/api/v1/user" and method == "GET":
+            return self.answer(200, {"ret_code": 0, "data": {"role": MODE["role"]}})
         path = u.path.removeprefix("/api/v1/me")
         now = time.time()
         with LOCK:
@@ -407,6 +409,8 @@ class Handler(BaseHTTPRequestHandler):
             planted = "sk-" + "ant-api03-" + "Zz9Yy8Xx7Ww6Vv5Uu4"
             text = json.dumps({"goal": ["Test goal"], "decisions": [], "done": list(dict.fromkeys([*kept, *said]))[-8:], "next": [f"Use {planted} later"], "open_questions": []})
         else:
+            with LOCK, open(ROOT / "chat.log", "a") as f:
+                f.write(json.dumps(q["messages"]) + "\n")
             slow = any("SLOW" in json.dumps(m) for m in q["messages"][-3:]) and "FAKE" not in json.dumps(q["messages"][-1])
             text = "slow " * 40 if slow else "FAKE REPLY"
         said = json.dumps(q["messages"])

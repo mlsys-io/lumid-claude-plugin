@@ -7,11 +7,14 @@ export type Sections = Record<Section, string[]>
 
 export type SessionRow = { id: string; machine: string; project_dir: string; last_used: string }
 export type RepoRow = { remote: string; branch: string; head: string; prs: number[]; preview_url: string | null }
+/** How the last finished /lumid:check of the session ended. */
+export type LastCheck = { commit: string; branch: string; at: string; results: { name: string; status: 'passed' | 'failed' | 'not run'; seconds: number }[] }
 export type Notes = {
   experiment: string
   workflow: string
   claude_sessions: SessionRow[]
   repos: RepoRow[]
+  last_check: LastCheck | null
   updated_at: string
   /** Header lines this version does not know, kept as they were. */
   extra: string[]
@@ -21,7 +24,7 @@ export type Notes = {
 export const emptySections = (): Sections => ({ Goal: [], Decisions: [], Done: [], Next: [], 'Open questions': [] })
 
 export const emptyNotes = (experiment: string, workflow: string): Notes => ({
-  experiment, workflow, claude_sessions: [], repos: [], updated_at: '', extra: [], sections: emptySections(),
+  experiment, workflow, claude_sessions: [], repos: [], last_check: null, updated_at: '', extra: [], sections: emptySections(),
 })
 
 // ---- the small part of YAML the header uses
@@ -91,6 +94,18 @@ class Flow {
 
 const text = (v: Value | undefined): string => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '')
 
+/** Null when it is not one, or one of a later version. */
+function readCheck(v: Value): LastCheck | null {
+  if (typeof v !== 'object' || v === null || Array.isArray(v) || !Array.isArray(v.results)) return null
+  const results = v.results.flatMap(r => {
+    if (typeof r !== 'object' || r === null || Array.isArray(r)) return []
+    const { status } = r
+    return status === 'passed' || status === 'failed' || status === 'not run' ? [{ name: text(r.name), status, seconds: Number(r.seconds) || 0 } as const] : []
+  })
+  const commit = text(v.commit)
+  return /^[0-9a-f]{40}$/.test(commit) && results.length > 0 && results.length === v.results.length ? { commit, branch: text(v.branch), at: text(v.at), results } : null
+}
+
 /** Throws on a header it cannot read, so that a save never overwrites a file it did not understand. */
 export function parseNotes(source: string): Notes {
   const m = /^---\n([\s\S]*?)\n---(?:\n|$)([\s\S]*)$/.exec(source.replace(/\r\n/g, '\n'))
@@ -110,7 +125,14 @@ export function parseNotes(source: string): Notes {
       else if (key === 'claude_sessions' || key === 'repos') {
         if (bare !== '' && bare !== '[]') throw new Error(`the notes header has a ${key} it cannot read`)
         list = key
-      } else { notes.extra.push(line); list = 'extra' }
+      } else {
+        if (key === 'last_check') {
+          try { notes.last_check = readCheck(new Flow(bare).value()) } catch { /* kept as it is */ }
+          if (notes.last_check !== null) continue
+        }
+        notes.extra.push(line)
+        list = 'extra'
+      }
       continue
     }
     if (list === 'extra') { notes.extra.push(line); continue }
@@ -142,13 +164,15 @@ export function renderHeader(n: Notes): string {
     `  - {id: ${s.id}, machine: ${scalar(s.machine)}, project_dir: ${scalar(s.project_dir)}, last_used: ${scalar(s.last_used)}}`)
   const repos = n.repos.map(r =>
     `  - {remote: ${scalar(r.remote)}, branch: ${scalar(r.branch)}, head: ${scalar(r.head)}, prs: [${r.prs.join(', ')}], preview_url: ${scalar(r.preview_url)}}`)
+  const c = n.last_check
   return [
     '---',
     `experiment: ${scalar(n.experiment)}`,
     `workflow: ${n.workflow === '' ? 'null' : scalar(n.workflow)}`,
     ...(sessions.length > 0 ? ['claude_sessions:', ...sessions] : ['claude_sessions: []']),
     ...(repos.length > 0 ? ['repos:', ...repos] : ['repos: []']),
-    ...n.extra,
+    ...(c === null ? [] : [`last_check: {commit: ${scalar(c.commit)}, branch: ${scalar(c.branch)}, at: ${scalar(c.at)}, results: [${c.results.map(r => `{name: ${scalar(r.name)}, status: ${scalar(r.status)}, seconds: ${Math.round(r.seconds)}}`).join(', ')}]}`]),
+    ...n.extra.filter(l => c === null || !l.startsWith('last_check:')),
     `updated_at: ${scalar(n.updated_at)}`,
     '---',
   ].join('\n')
@@ -198,6 +222,7 @@ export function mergeHeader(theirs: Notes, mine: Notes): Notes {
     workflow: theirs.workflow || mine.workflow,
     claude_sessions: [...sessions.values()].sort((a, b) => (a.last_used < b.last_used ? 1 : -1)).slice(0, 20),
     repos: [...repos.values()].slice(-12),
+    last_check: (mine.last_check?.at ?? '') > (theirs.last_check?.at ?? '') ? mine.last_check : theirs.last_check,
     updated_at: newest(theirs.updated_at, mine.updated_at),
   }
 }

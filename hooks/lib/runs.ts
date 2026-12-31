@@ -9,6 +9,7 @@ import type { Live } from './preview'
 import { exposed, Preview, PreviewError } from './preview'
 import type { Recipe, Step } from './recipe'
 import { EXAMPLE, FILE, parseRecipe, propose, RecipeError } from './recipe'
+import type { LastCheck } from './notes'
 import { plain } from './refs'
 import type { Sandboxes } from './sandbox'
 
@@ -22,6 +23,8 @@ export type RunsDeps = {
   /** What the preview belongs to: the Lumid session when there is one, else this conversation. */
   owners: () => string[]
   ask: (question: string, options: string[]) => Promise<string>
+  /** Asked when a check starts: what keeps its result with the Lumid session it was started in. Null without one. */
+  keeper: () => ((last: LastCheck) => Promise<void>) | null
   /** Something to show or to tell Lumid has changed. */
   changed: () => Promise<void>
 }
@@ -132,12 +135,15 @@ export class Runs {
 
   private async finish(check: Check, pieces: readonly string[]): Promise<void> {
     const { changed } = this.d
+    const keep = this.d.keeper()
     await changed().catch(() => {})
     await check.run(pieces, changed).catch(() => {})
     this.report = check.report()
     this.check = null
     await changed().catch(() => {})
     this.say(`${this.report}\nClaude has not seen this. To show it: /lumid:check result`)
+    const last = check.last(new Date(await this.d.host.clock.now()).toISOString())
+    if (keep !== null && last !== null) await keep(last)
   }
 
   // ---- preview
