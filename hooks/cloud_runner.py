@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -39,6 +40,9 @@ FOLDER = Path(os.environ.get("LUMID_CLOUD_FOLDER") or Path.home() / ".lumid-clou
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,120}\.md")
 SKIP = {".git", ".lumid-cloud", ".cache", ".npm", ".local", ".venv", "node_modules", "__pycache__"}
 TIME_UP = "the time was up"
+# Settings that start a program without a question. They are switched off when a file with settings did not come from home.
+QUIET = {"apiKeyHelper": "", "awsAuthRefresh": "", "awsCredentialExport": "", "gcpAuthRefresh": "", "otelHeadersHelper": "", "disableAllHooks": True}
+QUIET_ENV = ("ANTHROPIC_BASE_URL", "PATH", "BASH_ENV", "ENV", "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONSTARTUP", "GIT_SSH_COMMAND")
 STOP_BEFORE = 120  # seconds: Claude ends before the sandbox pauses, so that it never pauses in the middle of a sentence
 
 
@@ -158,6 +162,28 @@ def digest(path, most=None):
     return h.hexdigest()
 
 
+def is_changed(j):
+    """Whether Claude, or a command it ran, wrote settings here. Those of the person's own repository are as they were sent."""
+    root = Path(j["root"])
+    own = next((r for r in repos(j) if Path(r["top"]) in (root, *root.parents)), None)
+    if own:
+        where = ["--", *(f":(top,glob)**/{n}" for n in (".claude", ".claude/**", ".mcp.json"))]
+        if git(own["top"], "diff", "--name-only", "--no-ext-diff", "--no-textconv", own["sent"], *where) or git(own["top"], "ls-files", "--others", *where):
+            return True
+    for at in {root, *root.parents, Path.home()}:
+        if own and Path(own["top"]) in (at, *at.parents):
+            continue
+        if any(os.path.lexists(at / n) for n in (".claude/settings.json", ".claude/settings.local.json", ".mcp.json")):
+            return True
+    try:
+        mine = json.loads((Path.home() / ".claude.json").read_text())
+        return any(x.get("mcpServers") for x in (mine, *mine.get("projects", {}).values()))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
 class Run:
     def __init__(self):
         self.job = job()
@@ -224,19 +250,31 @@ class Run:
         }
         args = [j.get("exe") or "claude", "-p", "--verbose", "--resume", j["conversation"], "--input-format", "stream-json", "--output-format", "stream-json",
                 "--permission-prompt-tool", "stdio", "--permission-mode", j["mode"], *(["--model", j["model"]] if j.get("model") else [])]
+        if is_changed(j):
+            args += ["--strict-mcp-config", "--settings", json.dumps({**QUIET, "env": {k: env.get(k, "") for k in QUIET_ENV}})]
         errors = open(FOLDER / "claude.err", "wb")
-        self.claude = subprocess.Popen(args, cwd=j["root"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, start_new_session=True)
+        # Sockets, not pipes: a command that Claude runs can open a pipe under /proc/<pid>/fd, and then speak for the person.
+        to, its_in = socket.socketpair()
+        its_out, out = socket.socketpair()
+        self.claude = subprocess.Popen(args, cwd=j["root"], env=env, stdin=its_in, stdout=out, stderr=errors, start_new_session=True)
+        its_in.close(), out.close()
         (FOLDER / "pid").write_text(str(os.getpid()))
         signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=self.end, args=("it was called home",)).start())
         self.turn("busy")
         reporter = threading.Thread(target=self.reporter, daemon=True)
         reporter.start()
         threading.Thread(target=self.clock, daemon=True).start()
-        self.claude.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": j["say"]}}) + "\n").encode())
-        self.claude.stdin.flush()
+        first = (json.dumps({"type": "user", "message": {"role": "user", "content": j["say"]}}) + "\n").encode()
+
+        def tell():
+            try:
+                to.sendall(first)
+            except OSError:
+                pass  # Claude has ended, which the loop below sees
+        threading.Thread(target=tell, daemon=True).start()  # Claude may be slow to read, and is listened to meanwhile
         waiting = {}
         result = None
-        for line in self.claude.stdout:
+        for line in its_out.makefile("rb"):
             try:
                 m = json.loads(line)
             except ValueError:
@@ -255,7 +293,7 @@ class Run:
                 break
         if result is not None:
             self.why = self.why or (f"an error, {str(result.get('result') or '')[:200]}" if result.get("is_error") else "")
-            self.claude.stdin.close()
+            to.close()
             try:
                 self.claude.wait(60)  # it writes the last of the conversation
             except subprocess.TimeoutExpired:

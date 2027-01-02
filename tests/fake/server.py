@@ -542,7 +542,12 @@ class Handler(BaseHTTPRequestHandler):
         said = json.dumps(q["messages"])
         use = q.get("tools") and "ASKME" in said and "tool_result" not in said and "FAKE" not in said.rsplit("ASKME", 1)[1]
         asked = next(m for m in reversed(q["messages"]) if m["role"] == "user")["content"]
-        call = re.search(r"CALL (\w+) (\{.*?\})", asked if isinstance(asked, str) else " ".join(b.get("text", "") for b in asked)) if "tool_result" not in json.dumps(asked) else None
+        # One call after the other, each when the one before has its result.
+        words = lambda m: m["content"] if isinstance(m["content"], str) else " ".join(b.get("text", "") for b in m["content"])
+        said_at = max((i for i, m in enumerate(q["messages"]) if m["role"] == "user" and "tool_result" not in json.dumps(m["content"])), default=0)
+        calls = list(re.finditer(r"CALL (\w+) (\{.*?\})", words(q["messages"][said_at])))
+        done = sum("tool_result" in json.dumps(m["content"]) for m in q["messages"][said_at + 1:])
+        call = calls[done] if done < len(calls) else None
         if call and call[1] not in [t["name"] for t in q.get("tools") or []]:
             call = None
         use = use or call

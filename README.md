@@ -217,6 +217,9 @@ Lumid keeps a record of what runs in the sandbox and of what Claude is asked and
 
 - **Who answers there:** for Lumid admins, the Claude model you use here. For everybody else it is DeepSeek, an open model that Lumid runs, and not Claude: Lumid gives real Claude models to its admins only. It is slower, and weaker at hard work. The question says which one it will be.
 - **Permissions** are as they were here, but auto mode does not work there: Claude then edits files by itself and asks before commands. Nobody answers for you: when Claude has a question, the session waits until you bring it back.
+- **What a command there can do:** a command that you allowed, or that runs without asking, is a program of the same user as Claude. It cannot answer Claude's questions for you. But it can change every file in that
+  sandbox, also those that start and watch Claude, and read the session's own login, which can use the model and nothing else. So look at a command before you allow it, as you would here.
+- **Settings of your repository that start programs**, such as hooks in `.claude/settings.json`, count there as you sent them. When something in `.claude` or `.mcp.json` was changed there, hooks, helper programs and MCP servers stay off at the next start.
 - **Or without asking:** the question also offers `Send it, and run commands without asking`. Then Claude there changes files and runs every command by itself, so it can finish while you are away, and nobody checks the commands first. It has your code, the conversation and the internet, but none of your logins. It is never chosen for you, counts for that one time, and the session has its usual permissions again when it is back. It is not offered where your organization's settings forbid it.
 - **Time:** at most 8 hours. Claude ends two minutes before that, and the sandbox then sleeps for 30 days with everything in it. When Claude is done or waits and
   this computer is on, the terminal says so and the sandbox goes to sleep at once. `/lumid:sessions` says until when it is kept, and warns in the last five days.
@@ -318,7 +321,7 @@ line above the prompt says so. It cannot recognise every secret, for example an 
 ```
 claude plugin validate .
 claude plugin test .
-python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --sleep, --cloud, --cloud-again, --cloud-trouble, --cloud-many, --cloud-sleep, --killed, --standby, --talk, --chat, which can run at the same time
+python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --sleep, --cloud, --cloud-again, --cloud-trouble, --cloud-many, --cloud-safe, --cloud-sleep, --killed, --standby, --talk, --chat, which can run at the same time
 ```
 
 The last one runs the real Claude Code in tmux with a throwaway home, config and token, against the small servers in `tests/fake`. It makes no real
