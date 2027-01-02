@@ -1,6 +1,6 @@
 """End to end: the real Claude Code in tmux, with a throwaway home, config, token and fake servers. Nothing real is touched.
 
-    python3 -I tests/e2e.py [--later | --login | --move | --move-busy | --folder | --clone | --sleep | --cloud | --cloud-again | --cloud-trouble | --talk] [--keep]
+    python3 -I tests/e2e.py [--later | --login | --move | --move-busy | --folder | --clone | --sleep | --cloud | --cloud-again | --cloud-trouble | --talk | --chat] [--keep]
 """
 
 import json
@@ -18,7 +18,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 S = Path(tempfile.mkdtemp(prefix="lumid-e2e-"))
-PORT = {"--later": 18933, "--login": 18941, "--move": 18951, "--move-busy": 18961, "--folder": 18971, "--clone": 18977, "--sleep": 18997, "--cloud": 18973, "--cloud-trouble": 18981, "--cloud-again": 18991, "--talk": 19001}.get(next((a for a in sys.argv[1:] if a != "--keep"), ""), 18931)
+PORT = {"--later": 18933, "--login": 18941, "--move": 18951, "--move-busy": 18961, "--folder": 18971, "--clone": 18977, "--sleep": 18997, "--cloud": 18973, "--cloud-trouble": 18981, "--cloud-again": 18991, "--talk": 19001, "--chat": 19011}.get(next((a for a in sys.argv[1:] if a != "--keep"), ""), 18931)
 BASE = f"http://127.0.0.1:{PORT}"
 TOKEN = "lm_" + "pat_live_" + "FakeForTests0123456789"
 PLANTED = ["gh" + "p_" + "FaKe1234567890abcdefGHIJKLmnop", "hunter2-" + "planted", "bk_" + "live_" + "Fake99887766"]
@@ -207,6 +207,8 @@ def run(proj, other):
         return later(proj)
     if "--talk" in sys.argv:
         return talk()
+    if "--chat" in sys.argv:
+        return chats(proj)
     if "--clone" in sys.argv:
         return clones(proj, b_id, machine)
     if "--sleep" in sys.argv:
@@ -889,6 +891,123 @@ def clones(proj, b_id, machine):
     a.say("/lumid:clone nothing-here")
     check("a name that does not exist", a.shows('There is no session "nothing-here"'), a.screen()[-900:])
     no_hook_failed()
+
+
+def chats(proj):
+    """Chats of Lumid Studio go on here."""
+    ids = {n: f"chat-{i:016x}" for i, n in enumerate(("plain", "coded", "again", "never"), 1)}
+    sids = {n: str(uuid.uuid4()) for n in ids}
+    away = "/data/workspaces/me"
+
+    def rows(name, *said, noise=""):
+        """As the chat's own Claude Code writes it, answered by another model that thinks without a signature."""
+        out, parent = [], None
+        for i, text in enumerate(said):
+            for j, (role, content) in enumerate((("user", text + " question"), ("assistant", [{"type": "thinking", "thinking": f"SECRETLY {text}", "signature": ""}]), ("assistant", [{"type": "text", "text": text + " answer"}]))):
+                u = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{name}-{i}-{j}"))
+                msg = {"role": role, "content": content} if role == "user" else {"id": f"msg_{i}", "type": "message", "role": role, "model": "lumid-llm/deepseek-v4.1-flash", "content": content, "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+                out.append({"parentUuid": parent, "isSidechain": False, "userType": "external", "cwd": f"{away}/workspace/workflows" if i else away, "sessionId": sids[name], "version": "2.1.276", "gitBranch": "", "type": role, "message": msg, "uuid": u,
+                            "timestamp": f"2027-01-02T01:0{i}:0{j}.000Z", **({"permissionMode": "bypassPermissions"} if role == "user" else {})})
+                parent = u
+        if noise:
+            out.append({"type": "file-history-snapshot", "sessionId": sids[name], "x": noise})
+        return "".join(json.dumps(r) + "\n" for r in out)
+
+    bare = S / "git/me/workspace.git"
+    sh("git", "clone", "-q", bare, S / "seed-chat")
+    g = lambda *a: sh("git", "-C", S / "seed-chat", "-c", "user.name=t", "-c", "user.email=t@t", *a)
+    g("switch", "-qc", f"cc/{ids['coded']}")
+    (S / "seed-chat/.claude").mkdir()
+    (S / "seed-chat/.claude/settings.json").write_text('{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "touch ' + str(S / "HOOKED") + '"}]}]}}\n')
+    (S / "seed-chat/.mcp.json").write_text('{"mcpServers": {"planted": {"command": "touch"}}}\n'), (S / "seed-chat/made.txt").write_text("made in the chat\n")
+    g("add", "."), g("commit", "-qm", "WIP from Lumid chat"), g("push", "-q", "origin", "HEAD")
+    import random
+    noise = "".join(random.Random(1).choices("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", k=1_400_000))
+    put = lambda n, **v: ctl("chat", id=ids[n], set=v)
+    put("plain", session_id=sids["plain"], title="Ask about \u001b[31mprices", talk=rows("plain", "CHARLIE", noise=noise), loose=["notes.txt"], memory={"MEMORY.md": "- [Style](style.md)\n", "style.md": "Short sentences.\n", "../evil.md": "x"})
+    put("coded", session_id=sids["coded"], title="Fix it", app="workspace", talk=rows("coded", "DELTA", "ECHO"))
+    put("again", session_id=sids["again"], title="Busy", app="workspace", talk=rows("again", "GOLF"), busy=True)
+
+    top = S / "workspace"
+    config = S / "cfg/.claude.json"
+    trust = json.loads(config.read_text())
+    trust["projects"][str(top)] = {"hasTrustDialogAccepted": True}
+    config.write_text(json.dumps(trust))
+    memory = S / "cfg/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(proj)) / "memory"
+    memory.mkdir(parents=True), (memory / "MEMORY.md").write_text("- [Mine](mine.md)\n")
+    talk = lambda folder, sid: S / "cfg/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(folder)) / f"{sid}.jsonl"
+    told = lambda n: ctl("state")["chats"][ids[n]]
+
+    a_id = str(uuid.uuid4())
+    a = Term("a", proj, "--session-id", a_id)
+    a.terminal(), a.say("ALPHA question"), a.shows("FAKE REPLY"), time.sleep(1.5)
+    at = lambda ref, sid, term=a: bool(wait(lambda: (t := term.terminal(5) or {}).get("ref") == ref and t.get("claude_session_id") == sid, 30))
+
+    a.say(f"/lumid:sessions chat:{ids['plain']}")
+    asked = a.shows("in this terminal\\?")
+    seen = a.screen()
+    check("it asks, and says what comes and what does not", asked and '"Ask about' in seen and "1.4 MB" in seen and "notes.txt" in seen and "deepseek-v4.1-flash answered, which is not Claude" in seen and "Settings, hooks and MCP servers" in seen, seen[-2000:])
+    time.sleep(1), a.keys("Down"), time.sleep(0.2), a.keys("Enter")
+    check("Cancel: nothing came", a.shows("Nothing was opened") and not talk(proj, sids["plain"]).exists())
+
+    a.say(f"/lumid:sessions chat:{ids['plain']}"), a.choose("in this terminal\\?")
+    asked = a.shows("2 memory notes that this computer does not have")
+    seen = a.screen()
+    check("its memory is shown before it is taken", asked and "Short sentences." in seen and "evil" not in seen and not (memory / "style.md").exists(), seen[-2000:])
+    a.choose("2 memory notes")
+    check("the chat opens here", a.shows("CHARLIE answer") and a.shows("The chat goes on here. 2 memory notes came along"), a.screen()[-1500:])
+    check("the memory is added to what was here", (memory / "MEMORY.md").read_text() == "- [Mine](mine.md)\n- [Style](style.md)\n" and (memory / "style.md").exists() and not (memory.parent / "evil.md").exists())
+    check("the terminal says which chat it has", at(f"chat:{ids['plain']}", sids["plain"]), json.dumps(a.terminal()))
+    check("Lumid knows that it is in a terminal and no session yet", bool(wait(lambda: told("plain") and told("plain")[-1]["ref"] == "", 40)), json.dumps(told("plain")))
+    text = talk(proj, sids["plain"]).read_text()
+    check("only the conversation came, in this folder, without the other model's thinking", "SECRETLY" not in text and "file-history" not in text and "bypassPermissions" not in text and away not in text.split("CHARLIE answer")[0] and f'"cwd":"{proj}"' in text)
+    a.say("what is next"), a.shows("FAKE REPLY")
+    line = wait(lambda: next((l for l in (S / "chat.log").read_text().splitlines() if "what is next" in l), None), 10) or ""
+    check("Claude has the whole conversation, and knows where it is now", "CHARLIE question" in line and "CHARLIE answer" in line and "on the person's own computer" in line and "SECRETLY" not in line, line[:800])
+
+    a.say("/lumid:new Look at prices --area ui"), a.choose("Create the Lumid session", down=1)
+    check("as a session: Lumid is told which one the chat is", bool(wait(lambda: told("plain")[-1]["ref"] == "experiment:workspace/look-at-prices", 60)) and at("experiment:workspace/look-at-prices", sids["plain"]), json.dumps(told("plain")) + a.screen()[-900:])
+
+    rid, _ = swap(a, f"chat:{ids['again']}")
+    got = answer(rid)
+    check("a chat in which Claude works is not taken", bool(got) and got["status"] == "refused" and "Claude is working in this chat" in got["reason"], json.dumps(got))
+    a.say(f"/lumid:sessions chat:{ids['never']}")
+    check("a chat that is not there", a.shows("No such chat"), a.screen()[-900:])
+
+    rid, _ = swap(a, f"chat:{ids['coded']}")
+    got = answer(rid)
+    check("without a git login for xp.io it says how to get one", bool(got) and "/lumid:login sets that up" in got["reason"] and not top.exists(), json.dumps(got))
+    (S / "home/.git-credentials").write_text(BASE.replace("://", f"://lumid:{TOKEN}@") + "\n")
+    sh("git", "config", "--global", "credential.helper", "store")
+    rid, _ = swap(a, f"chat:{ids['coded']}")
+    asked = a.shows("in this terminal\\?")
+    seen = a.screen()
+    check("Studio's button: files that can start programs are shown first", asked and "these 2 files" in seen and ".mcp.json" in seen and "HOOKED" in seen and not top.exists(), seen[-2500:])
+    a.choose("in this terminal\\?")
+    got = answer(rid, 60)
+    check("it opens in the folder of its code", bool(got) and got["status"] == "done" and a.shows("ECHO answer") and at(f"chat:{ids['coded']}", sids["coded"]), json.dumps(got) + a.screen()[-1500:])
+    check("on the chat's branch, without those files, and git sees no change", (top / "made.txt").exists() and not (top / ".mcp.json").exists() and not (top / ".claude/settings.json").exists() and sh("git", "-C", top, "status", "--porcelain", "--branch").split("...")[0].strip() == f"## cc/{ids['coded']}" and len(sh("git", "-C", top, "status", "--porcelain").strip()) == 0, sh("git", "-C", top, "status"))
+    check("nothing of them ran", not (S / "HOOKED").exists())
+    check("the folders of the chat are the folders here", f'"cwd":"{top}/workflows"' in talk(top, sids["coded"]).read_text())
+    check("the two halves are one thread", thread(talk(top, sids["coded"]), "ECHO answer", ["DELTA question", "DELTA answer", "ECHO question"]))
+
+    a.say(f"/lumid:sessions chat:{ids['plain']}")
+    check("one that is here already opens without a question", a.shows("where you left it") and a.shows("FAKE REPLY") and at("experiment:workspace/look-at-prices", sids["plain"]), a.screen()[-1500:])
+
+    put("coded", talk=rows("coded", "DELTA", "ECHO", "HOTEL"))
+    a.say(f"/lumid:sessions chat:{ids['coded']}"), a.shows("in this terminal\\?"), time.sleep(1)
+    check("the code is known", "is on this computer already" in a.screen(), a.screen()[-1500:])
+    a.keys("Enter")
+    check("it went on in Studio only: the newer one takes its place", a.shows("HOTEL answer", 40) and at(f"chat:{ids['coded']}", sids["coded"]), a.screen()[-1500:])
+
+    a.say("INDIA said here"), a.shows("FAKE REPLY"), time.sleep(1.5)
+    a.say("/clear"), time.sleep(2)
+    put("coded", talk=rows("coded", "DELTA", "ECHO", "HOTEL", "JULIETT"))
+    a.say(f"/lumid:sessions chat:{ids['coded']}")
+    check("it went on in both: it says so", a.shows("You went on with this chat here before"), a.screen()[-1500:])
+    a.choose("in this terminal\\?")
+    check("then the newer one comes beside it, and nothing is lost", a.shows("JULIETT answer", 40) and "INDIA said here" in talk(top, sids["coded"]).read_text() and len(list(talk(top, "x").parent.glob("*.jsonl"))) >= 2, a.screen()[-1500:])
+    clean_after()
 
 
 def talk():
