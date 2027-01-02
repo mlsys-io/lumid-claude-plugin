@@ -9,7 +9,7 @@ import type { Host } from './host'
 import type { Notes, SessionRow } from './notes'
 import { parseNotes } from './notes'
 import { isSlug, plain, quote, slugify } from './refs'
-import type { Spec, Tail } from './summary'
+import type { Tail } from './summary'
 import { isAsleep, KEEP, readTail, renderSummary, sleepDays, summaryPath, withStatus } from './summary'
 import type { Running } from './swap'
 
@@ -19,6 +19,7 @@ const FIRST_LOOK = 60_000
 const PER_DAY = 3
 const COMPACT_MS = 5 * 60_000
 const TAIL = 2 * 1024 * 1024
+const BEAT = 10_000
 
 const LOOK = 'sleep:look'
 const TODAY = 'sleep:today'
@@ -44,6 +45,25 @@ export type SleepDeps = {
 }
 
 type Found = { id: string; notes: Notes; row: SessionRow; sha: string; file: string }
+
+export async function readEnd(host: Host, file: string): Promise<Tail> {
+  const { size } = await host.fs.stat(file)
+  const from = Math.max(0, size - TAIL)
+  const bytes = await host.fs.readBytes(file, from, size - from)
+  return readTail(new TextDecoder().decode(Uint8Array.from(atob(bytes), c => c.charCodeAt(0))))
+}
+
+/** `/compact` in a closed conversation itself. Safe mode: no plugin, hook or MCP server runs there, so it is no Lumid terminal; and it has no tools. */
+export async function compact(host: Host, id: string, folder: string, file: string): Promise<NonNullable<Tail['summary']>> {
+  const from = new Date(await host.clock.now()).toISOString()
+  const cwd = (await host.fs.exists(folder)) ? folder : '/'
+  const r = await host.process.run([(await host.claude()) || 'claude', '-p', `/compact ${KEEP}`, '--resume', id, '--output-format', 'json', '--safe-mode', '--tools', ''],
+    { cwd, timeoutMs: COMPACT_MS, stdin: '' })
+  if (r.exitCode !== 0) throw new Error(`Claude Code answered ${r.exitCode}`)
+  const { summary } = await readEnd(host, file)
+  if (summary === null || summary.at < from) throw new Error('Claude Code made no summary')
+  return summary
+}
 
 const parsed = (source: string | null): Notes | null => { try { return source === null ? null : parseNotes(source) } catch { return null } }
 
@@ -103,19 +123,16 @@ export class Sleeper {
         const n = t?.day === day ? t.n : 0
         if (n >= PER_DAY) return
         await d.host.store.set(TODAY, { day, n: n + 1 })
-        await d.host.store.set(NOW, { ref: `${app}/${f.id}`, until: (await d.host.clock.now()) + COMPACT_MS + 60_000 })
+        // Said all the time, so that the session is not held for long when this terminal is gone without a word.
+        let isOver = false
+        const say = async () => d.host.store.set(NOW, { ref: `${app}/${f.id}`, conversation: f.row.id, until: (await d.host.clock.now()) + 4 * BEAT })
+        await say()
+        void (async () => { for (;;) { await d.host.clock.sleep(BEAT); if (isOver) return; await say().catch(() => {}) } })().catch(() => {})
         try { await this.putToSleep(app, ws, f) } catch (error) {
           d.host.log(`${f.id} was not put to sleep: ${error instanceof Error ? error.message : 'unknown'}`, 'debug')
-        } finally { await d.host.store.delete(NOW) }
+        } finally { isOver = true; await d.host.store.delete(NOW) }
       }
     } finally { await ws.forget().catch(() => {}) }
-  }
-
-  private async tail(file: string): Promise<Tail> {
-    const { size } = await this.d.host.fs.stat(file)
-    const from = Math.max(0, size - TAIL)
-    const bytes = await this.d.host.fs.readBytes(file, from, size - from)
-    return readTail(new TextDecoder().decode(Uint8Array.from(atob(bytes), c => c.charCodeAt(0))))
   }
 
   /** Open anywhere, in any conversation of the session, also one that the notes do not know yet. */
@@ -133,10 +150,10 @@ export class Sleeper {
   private async isLeftAlone(app: string, f: Found, before: string, work: Work | undefined): Promise<boolean> {
     const { host } = this.d
     if (await this.isOpen(app, f)) return false
-    const { lastAt } = await this.tail(f.file)
+    const { lastAt, summary } = await readEnd(this.d.host, f.file)
     if (lastAt === '' || lastAt >= before) return false // also when its end cannot be read
     const tried = (await host.store.get(triedKey(app, f.id))) as Tried | undefined
-    if (tried?.state === `${f.row.id} ${lastAt}`) return false
+    if (tried?.state === `${f.row.id} ${lastAt}` && summary === null) return false // with one, its terminal was gone before it could save it
     const prs = work?.prs ?? []
     if (prs.some(p => ['open', 'draft'].includes(p.state) || ['running', 'waiting'].includes((p as { delivery?: { state?: string } | null }).delivery?.state ?? ''))) return false
     const mine = new Map<string, { branches: Set<string>; numbers: Set<number> }>()
@@ -159,11 +176,11 @@ export class Sleeper {
   private async putToSleep(app: string, ws: Workspace, f: Found): Promise<void> {
     const { d } = this
     const { host } = d
-    const first = await this.tail(f.file)
+    const first = await readEnd(this.d.host, f.file)
     const key = triedKey(app, f.id)
     // Written before it is tried: whatever goes wrong, the same state is not paid for twice.
     await host.store.set(key, { state: `${f.row.id} ${first.lastAt}`, at: await host.clock.now() } satisfies Tried)
-    const summary = first.summary ?? await this.compact(f)
+    const summary = first.summary ?? await compact(host, f.row.id, f.row.project_dir, f.file)
     if (await this.isOpen(app, f)) { await host.store.delete(key); return }
     const text = await renderSummary(t => host.session.redact(t), summary, f.row.id)
     try {
@@ -188,23 +205,12 @@ export class Sleeper {
     }
   }
 
-  /** `/compact` in the closed conversation itself. Safe mode: no plugin, hook or MCP server runs there, so it is no Lumid terminal; and it has no tools. */
-  private async compact(f: Found): Promise<NonNullable<Tail['summary']>> {
-    const { host } = this.d
-    const from = new Date(await host.clock.now()).toISOString()
-    const cwd = (await host.fs.exists(f.row.project_dir)) ? f.row.project_dir : '/'
-    const r = await host.process.run([(await host.claude()) || 'claude', '-p', `/compact ${KEEP}`, '--resume', f.row.id, '--output-format', 'json', '--safe-mode', '--tools', ''],
-      { cwd, timeoutMs: COMPACT_MS, stdin: '' })
-    if (r.exitCode !== 0) throw new Error(`Claude Code answered ${r.exitCode}`)
-    const { summary } = await this.tail(f.file)
-    if (summary === null || summary.at < from) throw new Error('Claude Code made no summary')
-    return summary
-  }
-
   /** Is it being put to sleep at this moment? Then its conversation is in use. */
   async isBusy(app: string, id: string): Promise<boolean> {
-    const held = (await this.d.host.store.get(NOW)) as { ref?: unknown; until?: unknown } | undefined
-    return held?.ref === `${app}/${id}` && typeof held.until === 'number' && held.until > (await this.d.host.clock.now())
+    const held = (await this.d.host.store.get(NOW)) as { ref?: unknown; conversation?: unknown; until?: unknown } | undefined
+    if (held?.ref !== `${app}/${id}` || typeof held.until !== 'number') return false
+    // Its terminal may be gone while the Claude Code it started still writes the summary.
+    return held.until > (await this.d.host.clock.now()) || (await this.d.running().catch(() => [])).some(r => r.sessionId === held.conversation && r.kind !== 'interactive')
   }
 
   /** Sessions that should be asleep and are not, because no summary could be made on this computer. */

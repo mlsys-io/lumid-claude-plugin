@@ -162,6 +162,9 @@ words it is told to continue with the next steps. Leave the computer on until th
 
 - how big the conversation is, and how many places in it look like a key or password;
 - your code: the last 50 commits of your branch, and the files that are not in a commit. Those that look like holding a secret are named. Files that git ignores stay here;
+- **with several repositories**, every one the session has its own worktree of (`<start folder>/_work/<session>/…`), at most 12, each with its own line. When you started Claude
+  in a folder that is no repository, nothing else of that folder goes, neither your clones nor other sessions' work; only its `CLAUDE.md` and `.claude/skills`, as plain text, up to 2 MB.
+  A session without code goes with the conversation alone;
 - Claude's memory of the project. Notes that look like holding a key stay here.
 
 Your logins, settings, MCP servers, background commands and the output files of earlier subagents stay here. The only login in the sandbox is made for that one
@@ -171,9 +174,12 @@ Lumid keeps a record of what runs in the sandbox and of what Claude is asked and
 - **Who answers there:** for Lumid admins, the Claude model you use here. For everybody else it is DeepSeek, an open model that Lumid runs, and not Claude: Lumid gives real Claude models to its admins only. It is slower, and weaker at hard work. The question says which one it will be.
 - **Permissions** are as they were here, but auto mode does not work there: Claude then edits files by itself and asks before commands. Nobody answers for you: when Claude has a question, the session waits until you bring it back.
 - **Or without asking:** the question also offers `Send it, and run commands without asking`. Then Claude there changes files and runs every command by itself, so it can finish while you are away, and nobody checks the commands first. It has your code, the conversation and the internet, but none of your logins. It is never chosen for you, counts for that one time, and the session has its usual permissions again when it is back. It is not offered where your organization's settings forbid it.
-- **Time:** at most 8 hours. Claude ends two minutes before that, and the sandbox then sleeps for a week with everything in it. When Claude is done or waits and
-  this computer is on, the terminal says so and the sandbox goes to sleep at once. Otherwise it runs, and costs, until the 8 hours are over.
-- **One at a time.** Bring one back before you send the next.
+- **Time:** at most 8 hours. Claude ends two minutes before that, and the sandbox then sleeps for 30 days with everything in it. When Claude is done or waits and
+  this computer is on, the terminal says so and the sandbox goes to sleep at once. `/lumid:sessions` says until when it is kept, and warns in the last five days.
+- **Another 8 hours there:** open the session with `/lumid:sessions <name>` and choose `Go on in the cloud`, or type `/lumid:sessions send <what to do>` in an empty terminal. It asks
+  as before. Only your words leave this computer then.
+- **A long conversation** can be summed up first, with `Compact it first`. Claude there then goes on from the summary. The whole conversation still goes along.
+- **How many at once:** as many as Lumid has room for, five at most.
 
 **Bringing it back:** `/lumid:sessions <name>`, or its button in Studio, on the computer it was sent from. It says how the session stands and asks. Then the conversation goes on
 in your terminal, and the code is in place as it was there, committed or not. Nothing you changed in the meantime is overwritten: then the code comes on a branch `cloud/<name>`,
@@ -181,7 +187,14 @@ changed memory notes are saved beside yours, and a conversation that went on her
 Changes to files that can start programs by themselves, such as `.mcp.json` or anything in `.claude`, also come on a branch, for you to look at first.
 What you had staged is no longer staged; the files are the same.
 
+**With several repositories** each comes back by itself. One that cannot be put in its place does not hold up the others: it says which, and its work is saved in
+`~/.lumid/from-cloud/<session>/`, as a git bundle. What is too big for that stays in the sandbox, and `/lumid:sessions <name>` gets it later. Clones that Claude made there, and files it
+made outside every repository, are named and saved in the same folder, not put in place.
+
 If sending fails, for example because the computer went to sleep, nothing here has changed, and the conversation opens again.
+
+**When a terminal is closed by force**, or the power goes, in the middle of any of this: the next terminal on this computer finishes or ends it, usually within two minutes, and says so.
+What had not started in the cloud is here as before, and what runs there is found again.
 
 ## What is sent to Lumid
 
@@ -201,7 +214,7 @@ for that repository, **and by `/lumid:sessions send`**, which asks every time an
 | The commit's first 8 characters and the names of the checks, as labels on the sandbox | With the line above | Lumid's list of your sandboxes |
 | The preview's link, with its key | While a preview runs, for sessions tied to Lumid | lum.id, shown only to you, kept 30 days or until the preview stops |
 | **The whole conversation, your code with changes that are not committed, and Claude's memory of the project** | `/lumid:sessions send`, after you agree, each time | A sandbox at Lumid, deleted when you bring the session back, and at the latest a week after its time. What runs there is recorded as described above |
-| That session's name, the machine's name, the sandbox, and whether Claude works, waits or is done | While a session is in the cloud | lum.id, kept until you bring it back, 8 days at most |
+| That session's name, the machine's name, the sandbox, and whether Claude works, waits or is done | While a session is in the cloud | lum.id, kept until you bring it back, 31 days at most |
 | Your report, as shown to you | `/lumid:report`, after you agree | lum.id |
 
 The five sections are written by one call to a small Claude model, through the same account as your session. It reads the most recent messages, about
@@ -238,7 +251,7 @@ line above the prompt says so. It cannot recognise every secret, for example an 
 ```
 claude plugin validate .
 claude plugin test .
-python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --sleep, --cloud, --cloud-again, --cloud-trouble, which can run at the same time
+python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --sleep, --cloud, --cloud-again, --cloud-trouble, --cloud-many, --cloud-sleep, --killed, which can run at the same time
 ```
 
 The last one runs the real Claude Code in tmux with a throwaway home, config and token, against the small servers in `tests/fake`. It makes no real

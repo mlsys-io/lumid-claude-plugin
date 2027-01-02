@@ -146,6 +146,7 @@ export const register: Register = (on, options) => {
   on('prompt.submit', ($, e, next) => {
     const opened = /^\/mcp__lumid__open\s+(\S+)\s*$/.exec(e.text.slice(0, 300))
     if (opened) lumid?.follow(opened[1] ?? '')
+    else lumid?.asked(e.text)
     return next(e)
   })
 

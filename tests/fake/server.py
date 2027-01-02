@@ -25,7 +25,7 @@ BARE = ROOT / "git" / "me" / "workspace.git"
 LOCK = threading.Lock()
 TERMINALS, REQUESTS, ANSWERS, WORK, FEEDBACK = {}, {}, {}, {}, []
 BOXES, JOBS = {}, {}
-MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "life": 8 * 3600, "role": "user"}
+MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "refuse_start": False, "stall": "", "life": 8 * 3600, "role": "user"}
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = r"[a-z0-9][a-z0-9_-]{0,62}"
 STATES = {"idle", "busy", "waiting"}
@@ -191,6 +191,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/cloud-sessions" and method == "GET":
                 return self.answer(200, {"session": CLOUD["session"]})
             if path == "/cloud-sessions" and method == "POST":
+                if MODE["refuse_start"]:
+                    return self.answer(503, {})
                 if CLOUD["session"]:
                     return self.answer(409, {"session": CLOUD["session"]})
                 if set(body) != {"sandbox_id", "claude_session_id", "ref", "name", "machine"} or body["sandbox_id"] not in BOXES:
@@ -263,7 +265,7 @@ class Handler(BaseHTTPRequestHandler):
                 (ROOT / "boxes" / bid).mkdir(parents=True, exist_ok=True)
                 return {"id": bid, "state": "running"}
             if tool == "sandbox_list":
-                return {"sandboxes": [{"id": k, "metadata": b["metadata"]} for k, b in BOXES.items() if b["state"] == "running"]}
+                return {"sandboxes": [{"id": k, "metadata": b["metadata"]} for k, b in BOXES.items() if b["state"] in ("running", "paused")]}
             bid = a["sandbox_id"]
             box = BOXES.get(bid)
             if box and box["metadata"].get("cloud_session"):
@@ -309,7 +311,11 @@ class Handler(BaseHTTPRequestHandler):
         """A session's sandbox. Its commands really run, with a home of its own; the project lies in that home too, since this is one machine."""
         home = ROOT / "boxes" / bid
         key = lambda p: re.sub(r"[^A-Za-z0-9]", "-", str(p))
-        into = lambda t: t.replace("/home/user", str(home)).replace(str(ROOT / "proj"), str(home / "top")).replace(key(ROOT / "proj"), key(home / "top"))
+        def into(t):
+            t = t.replace("/home/user", str(home))
+            for here, there in (("proj", "top"), ("start", "start")):
+                t = t.replace(str(ROOT / here), str(home / there)).replace(key(ROOT / here), key(home / there))
+            return t
         if box["state"] in ("killed", "expired"):
             raise LookupError("not_found: no such sandbox")
         if tool == "sandbox_get":
@@ -345,7 +351,10 @@ class Handler(BaseHTTPRequestHandler):
             code = job["run"].poll()
             tail = (ROOT / f"{a['process_id']}.log").read_text(errors="replace")[-a.get("tail_bytes", 0):]
             return {"processes": [{"process_id": a["process_id"], "state": "running" if code is None else "exited", **({} if code is None else {"exit_code": code}), "log_tail": tail}]}
-        env = {"HOME": str(home), "PATH": f"{ROOT}/bin:{os.environ['PATH']}", "LANG": "C.UTF-8", "IS_SANDBOX": "1"}  # Claude Code refuses to skip permissions as root, which the CI is
+        if MODE["stall"] and MODE["stall"] in a["command"]:
+            (ROOT / "stalled").write_text(a["command"])
+            raise LookupError("rate_limited: later")  # asked again and again, so a terminal can be killed right before it
+        env = {"HOME": str(home), "PATH": f"{ROOT}/bin:{os.environ['PATH']}", "LANG": "C.UTF-8", "IS_SANDBOX": "1", "TMPDIR": str(home / "tmp")}  # Claude Code refuses to skip permissions as root, which the CI is
         box["commands"].append({"command": a["command"], "user": a.get("user"), "env": a.get("env"), "cwd": a.get("cwd")})
         script = "chown() { :; }\n" + into(a["command"])
         if not a.get("background"):
@@ -371,6 +380,8 @@ class Handler(BaseHTTPRequestHandler):
                 next(v for v in LOGINS.values() if v["code"] == q["code"])["state"] = q["state"]
             if what == "box":
                 BOXES[q["id"]].update(q["set"])
+            if what == "cloud":  # what lum.id does by itself: puts one to sleep, or forgets it
+                CLOUD["session"] = {**CLOUD["session"], **q} if q else None
             if what == "mode":
                 MODE.update(q)
             return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "feedback": FEEDBACK, "logins": list(LOGINS.values()), "cloud": CLOUD["session"], "cloud_token": CLOUD["token"], "cloud_states": CLOUD["states"],
