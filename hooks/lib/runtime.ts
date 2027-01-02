@@ -12,12 +12,14 @@ import type { PrInfo } from './github'
 import type { Host } from './host'
 import type { LastCheck, Notes, Row, SessionRow } from './notes'
 import { parseNotes, parseReply, renderBody, SCHEMA, SECTIONS, SYSTEM, transcript } from './notes'
+import type { Question } from './question'
+import { fit, NotAsked } from './question'
 import { isCloneUrl, isSafeBase, isSlug, lastTitle, parseRef, plain, quote, slugify } from './refs'
 import { briefing, Cloner, repoName, repositories } from './clone'
 import type { Code } from './clone'
 import { Chats } from './chat'
-import { Cloud, projectKey, stateWords } from './cloud'
-import type { Session } from './cloud'
+import { Cloud, projectKey } from './cloud'
+import { sessionFolders } from './cloud_code'
 import { checked, measured, noted, shipped } from './results'
 import { Runs } from './runs'
 import { Sandboxes } from './sandbox'
@@ -33,6 +35,7 @@ import { Talk, TOOLS } from './talk'
 
 const SAVE_EVERY = 10 * 60_000
 const HOUSEKEEPING = 15_000
+const DOING = { busy: 'working', waiting: 'waiting', idle: 'idle' } as const
 const LOOK = 2_000
 const TITLE_TAIL = 512 * 1024
 const SIGN_IN = 'Type /lumid:login to sign in.'
@@ -85,6 +88,10 @@ export class Runtime {
   private sleeper: Sleeper | null = null
   /** This conversation's session may be asleep, and that was not looked up yet. */
   private isWakeDue = false
+  /** Its folders are made again, and what changed is looked up. */
+  private waking: Promise<unknown> = Promise.resolve()
+  /** The conversation that came home from the cloud and is to open here. */
+  private cameBack = ''
 
   private failures = 0
   /** Why Lumid turned the token down, in words for the person; '' while it is accepted. */
@@ -110,6 +117,15 @@ export class Runtime {
   private listed: string[] = []
   private shown = ''
   private isKeeping = false
+  /** A prompt was taken, and its turn has not ended. */
+  private isWorking = false
+  /** When the last turn ended, and when the last one that was stopped. */
+  private quietSince = 0
+  private cutAt = 0
+  /** The end of the turn after which the last copy was made. */
+  private copiedFor = 0
+  /** When Lumid last heard of this conversation in this terminal. */
+  private heardAt = 0
   /** The session that /lumid:clone is getting. */
   private cloning: string | null = null
   private isCloneStopped = false
@@ -160,12 +176,14 @@ export class Runtime {
       away: id => this.cloud?.away(id) ?? Promise.resolve('no' as const),
       bring: (id, isStopped, moving) => {
         if (this.cloud === null) throw new ApiError(0)
-        return this.cloud.bring(id, isStopped, moving)
+        return this.cloud.bring(id, isStopped, moving).then(back => { if (!('status' in back)) this.cameBack = back.sessionId; return back })
       },
       opened: async t => {
         if (t.experiment !== '') await this.bind(t.sessionId, { ref: `experiment:${t.app}/${t.experiment}`, app: t.app, experiment: t.experiment, workflow: '', cloneUrl: t.cloneUrl })
         if (this.binding === null) this.sessionId = '' // the heartbeat was here first, before it was tied
         await this.adopt()
+        if (t.sessionId === this.cameBack) { this.turnEnded(); this.lastSummary = 0 } // what was done there goes into the notes soon
+        this.cameBack = ''
       },
       notice: async text => {
         this.pending = text
@@ -246,6 +264,14 @@ export class Runtime {
         return isOpen
       },
       bind: (id, binding) => this.bind(id, binding),
+      open: ref => {
+        const { sessionId } = this
+        void (async () => {
+          if (!(await this.leave(sessionId, () => false))) return
+          const o = await this.open(`local-${ref}`, ref)
+          if (o.isSaid !== true && (o.status !== 'done' || o.reason !== '')) host.log(o.reason)
+        })().catch(() => {})
+      },
     })
     this.chats = new Chats({
       host, home: this.home, xpUrl: this.settings.xpUrl,
@@ -277,7 +303,7 @@ export class Runtime {
       running: () => this.running(),
       away: async id => {
         if (this.cloud === null || (await this.cloud.sent(id)) !== null) return true
-        return (await this.cloud.status())?.claude_session_id === id
+        return (await this.cloud.status()).all.some(s => s.claude_session_id === id)
       },
       terminals: async () => {
         const { terminals } = (await this.need().call('GET', '/me/terminals')) as { terminals?: Terminal[] }
@@ -333,6 +359,8 @@ export class Runtime {
     const id = await this.host.session.id()
     if (id === this.sessionId) return
     this.sessionId = id
+    this.heardAt = 0
+    this.isWorking = false
     this.root = await this.host.session.root()
     this.name = ''
     this.rows = []
@@ -350,6 +378,7 @@ export class Runtime {
     await this.auto.begin(id).catch(() => {})
     await this.talk.begin(id, this.root).catch(() => {})
     if (this.runs !== null) { this.runs.previewAt = 0; await this.runs.load().catch(() => {}) }
+    if (this.binding !== null) for (const dir of (await sessionFolders(this.host, id, this.binding.experiment, this.root).catch(() => ({ dirs: [] }))).dirs) this.addFolder(dir)
     await this.draw()
     this.isWakeDue = this.binding !== null
     if (this.binding !== null) {
@@ -418,6 +447,28 @@ export class Runtime {
 
   // ---- what happens in the session. These run inside hooks, so they only remember and return.
 
+  /** Claude is asked something. A terminal can be closed by force at any moment, so the next one knows from now on that notes may be missing. */
+  asked(text: string): void {
+    if (/^\s*[/!]/.test(text)) return
+    this.isWorking = true
+    this.owe()
+  }
+
+  /** A prompt waits while it is not known whether this session or the one that began in the cloud by itself goes on. What to say instead of
+   *  taking it, or ''. */
+  async refusal(text: string): Promise<string> {
+    const standby = this.cloud?.standby
+    if (standby === undefined || /^\s*[/!]/.test(text)) return ''
+    const id = this.sessionId
+    const isOpen = standby.asking !== null || await standby.isTaken(id, (await this.host.clock.now()) - this.heardAt).catch(() => false)
+    return isOpen ? standby.settle(id) : ''
+  }
+
+  private owe(): void {
+    if (this.api === null || this.binding === null) return
+    void this.host.store.set(`pending:${this.sessionId}`, { sessionId: this.sessionId, root: this.root, binding: this.binding } satisfies Pending).catch(() => {})
+  }
+
   /** A prompt went in; its text, when the person typed it and it is no command. */
   heard(text: string): void {
     if (this.api === null && this.problem !== null) return
@@ -437,8 +488,11 @@ export class Runtime {
     try { return { isOk: true, text: await this.talk.workOn(input) } } catch (error) { return { isOk: false, text: this.explain(error) } }
   }
 
-  turnEnded(): void {
+  turnEnded(reason = 'answer'): void {
     if (this.api === null) return
+    this.isWorking = false
+    void this.host.clock.now().then(now => { this.quietSince = now; if (reason === 'aborted') this.cutAt = now })
+    this.owe()
     void (async () => {
       this.rows = await this.host.session.messages({ last: 60 }).then(r => r ?? this.rows)
       this.isDirty = true
@@ -487,6 +541,9 @@ export class Runtime {
       }
     }
     if (this.runs !== null) work.push(this.runs.end(Math.min(ms, 1_000)))
+    // Claude Code ends the turn first when it is closed in the middle of one, and that work is not done.
+    const isCut = this.isWorking || (await this.host.clock.now()) - this.cutAt < 3_000
+    if (isOnline && this.cloud !== null) work.push(this.cloud.standby.tell(this.sessionId, this.state === 'waiting' ? 'waiting' : isCut ? 'working' : 'idle').catch(() => {}))
     if (isOnline) work.push(this.api.call('DELETE', `/me/terminals/${this.terminalId}`, undefined, Math.min(ms, 800)).catch(() => {}))
     if (work.length > 0) await Promise.race([Promise.allSettled(work), this.host.clock.sleep(ms).catch(() => {})])
   }
@@ -510,6 +567,10 @@ export class Runtime {
       asked = answer.next_poll_sec
       this.failures = 0
       this.rejected = ''
+      const id = this.sessionId
+      const silence = (await this.host.clock.now()) - this.heardAt
+      this.heardAt = await this.host.clock.now()
+      void this.byItself(id, silence).catch(() => {})
       this.onRequest(answer.request)
     } catch (error) {
       const status = error instanceof ApiError ? error.status : 0
@@ -518,6 +579,14 @@ export class Runtime {
     }
     await this.draw().catch(() => {})
     this.pollIn(nextDelay(this.failures, asked))
+  }
+
+  /** For a session that goes on in the cloud by itself: did it, while nobody heard of this terminal? And Lumid hears what Claude does. */
+  private async byItself(id: string, silence: number): Promise<void> {
+    const standby = this.cloud?.standby
+    if (standby === undefined) return
+    if (await standby.isTaken(id, silence)) await standby.settle(id)
+    else if (!this.isWakeDue && id === this.sessionId) await standby.tell(id, DOING[this.state])
   }
 
   /** A last word on this session before the terminal lets go of it, so that Studio does not keep a dead link. */
@@ -621,6 +690,14 @@ export class Runtime {
       if (this.chat !== '' && this.failures === 0) await this.chats?.tell(this.chat, id, this.binding?.ref ?? '', this.machine).catch(() => {})
       await this.runs?.look().catch(() => {})
       await this.cloud?.look().catch(() => {})
+      if (this.cloud !== null && this.failures === 0 && !this.swapper.isPending && id === this.sessionId) {
+        const { standby } = this.cloud
+        const doing = DOING[await this.readState()]
+        standby.isOver = async b => (await this.base()).sessions.find(s => s.id === b.experiment)?.isActive === false
+        void standby.look(id, doing, this.quietSince, this.copiedFor !== this.quietSince)
+        if (doing !== 'working' && now - this.quietSince > 150_000) this.copiedFor = this.quietSince
+        void standby.check(now).catch(() => {})
+      }
       if (this.isWakeDue && this.failures === 0) void this.wakeUp()
       void this.sleeper?.look()
       await this.draw()
@@ -642,7 +719,7 @@ export class Runtime {
       const asleep = await wake(this.space(binding), binding.experiment)
       if (asleep === null) return
       // Not waited for by the next save: it asks GitHub and may make worktrees.
-      void news(this.host, binding.experiment, asleep, this.root).then(async said => {
+      this.waking = news(this.host, binding.experiment, asleep, this.root).then(async said => {
         if (!isHere()) return
         await this.host.session.note(said.claude)
         this.host.log(said.person)
@@ -741,6 +818,7 @@ export class Runtime {
         const repo = snap.repos.length > 0 ? null : await readRepo(this.host, snap.root)
         const isSummed = await this.write(repo === null ? snap : { ...snap, repos: [repo] }, withModel, timeoutMs)
         if (withModel && !isSummed && snap.sessionId === this.sessionId) this.isDirty = true
+        if (withModel && isSummed && (snap.sessionId !== this.sessionId || (!this.isDirty && await this.readState() === 'idle'))) await this.host.store.delete(`pending:${snap.sessionId}`)
         this.saveProblem = ''
       } catch (error) {
         if (withModel && snap.sessionId === this.sessionId) this.isDirty = true
@@ -858,6 +936,7 @@ export class Runtime {
   }
 
   private explain(error: unknown): string {
+    if (error instanceof NotAsked) return error.message
     if (error instanceof ApiError) {
       if (error.status === 0 || error.status >= 500) return 'Lumid did not answer. Nothing was changed. Your session goes on as usual.'
       if (error.status === 401) return `The Lumid token is not valid any more. ${SIGN_IN}`
@@ -870,8 +949,15 @@ export class Runtime {
     return 'That did not work.'
   }
 
-  private async ask(question: string, options: string[]): Promise<string> {
-    return this.host.ask(question, options).catch(() => '')
+  /** '' when the person chose nothing. Throws when the question could not be shown: that is no answer. */
+  private async ask(question: Question, options: string[]): Promise<string> {
+    const { text, above } = fit(question)
+    for (const part of above) this.host.log(part)
+    return this.host.ask(text, options).catch(error => {
+      const why = error instanceof Error ? error.message : ''
+      if (/dismissed|no answer/.test(why)) return ''
+      throw new NotAsked(plain(why, 300) || 'nothing')
+    })
   }
 
   async command(name: string, args: string): Promise<string> {
@@ -903,7 +989,11 @@ export class Runtime {
     }
     const send = /^send(?:\s+([\s\S]+))?$/.exec(pick)
     if (this.cloud?.isSending) return 'A session is being sent to the cloud. Wait until it arrived, or press 0 to cancel.'
-    if (send && this.cloud !== null) return this.cloud.send((send[1] ?? '').trim())
+    if (send && this.cloud !== null) {
+      // One that was just woken first gets its folders back, since they go too.
+      await Promise.race([this.saving.then(() => this.waking), this.host.clock.sleep(90_000)])
+      return this.cloud.send((send[1] ?? '').trim())
+    }
     const chat = parseRef(pick)
     if (chat?.kind === 'chat') {
       this.host.clock.after(200, () => void this.open(`local-${chat.id}`, chat.text).then(o => { if (!o.isSaid) this.host.log(o.reason) }))
@@ -915,16 +1005,20 @@ export class Runtime {
       if (id === undefined) return 'There is no session with that number. Run /lumid:sessions to see the list.'
       const ref = parseRef(`experiment:${app.app}/${id}`)
       if (ref === null) return 'That is not a session name.'
+      const hasRest = await this.cloud?.hasRest(ref.text) ?? false
       // This command must end before Claude Code can open another session.
       this.host.clock.after(200, () => void this.open(`local-${ref.id}`, ref.text).then(o => {
-        if (o.status !== 'done' || (o.reason !== '' && !o.isSaid)) this.host.log(o.reason)
-      }))
+        if (o.isSaid !== true && (o.status !== 'done' || o.reason !== '')) this.host.log(o.reason)
+        return hasRest && o.status === 'done' ? this.cloud?.bringRest(ref.text) : ''
+      }).then(words => { if (words) this.host.log(words) }).catch(error => { if (error instanceof NotAsked) this.host.log(error.message) }))
       return `Opening ${ref.id}.`
     }
     const ws = this.space(app)
     const heads = await ws.fetch()
     const open = await this.need().call('GET', '/me/terminals').then(v => (v as { terminals?: Terminal[] }).terminals ?? [], () => [] as Terminal[])
-    const cloud: Session | null = await this.cloud?.status().catch(() => null) ?? null
+    await this.cloud?.tidy().catch(() => {}) // so that it does not name what another terminal left unfinished
+    const inCloud = new Map<string, string>()
+    for (const s of await this.cloud?.status().then(x => x.all, () => []) ?? []) inCloud.set(s.claude_session_id, await this.cloud?.listWords(s) ?? '')
     const all = await Promise.all([...heads].filter(([b]) => b.startsWith('cc/') && isSlug(b.slice(3))).map(async ([b, sha]) => {
       const source = await ws.read(sha, `notes/${b.slice(3)}.md`).catch(() => null)
       try { return source === null ? null : parseNotes(source) } catch { return null }
@@ -950,7 +1044,8 @@ export class Runtime {
       ...rows.map((n, i) => {
         const last = n.claude_sessions[0]
         const terminal = open.find(t => t.ref === `experiment:${app.app}/${n.experiment}`)
-        const where = cloud !== null && n.claude_sessions.some(c => c.id === cloud.claude_session_id) ? `in the cloud, where it ${stateWords(cloud)}`
+        const away = n.claude_sessions.find(c => inCloud.has(c.id))
+        const where = away !== undefined ? inCloud.get(away.id)
           : this.binding?.experiment === n.experiment ? 'open here'
           : terminal ? `open in ${plain(terminal.name, 60)} on ${plain(terminal.machine, 60)}`
           : last ? `${plain(last.machine, 60)}:${plain(last.project_dir, 120)}` : 'not started'
@@ -958,6 +1053,8 @@ export class Runtime {
       }),
       ...(resting.length > 0 ? ['Asleep (opening one wakes it):', ...lines(resting, rows.length)] : []),
       ...(asleep.length > resting.length ? [`and ${asleep.length - resting.length} more${isAll ? '' : ': /lumid:sessions asleep'}`] : []),
+      ...(await this.cloud?.restLines().catch(() => []) ?? []),
+      ...(await this.cloud?.standby.lines().catch(() => []) ?? []),
       ...(over.length > 0 ? [finishedLine(over)] : []),
       'Switch with /lumid:sessions <number or name>. See what one achieved with /lumid:results <number or name>. Let this one go on in the cloud with /lumid:sessions send.',
       ...(rows.some(n => n.claude_sessions.length > 0 && !n.claude_sessions.some(c => c.machine === this.machine)) ? ['One from another computer goes on here with /lumid:clone <number or name>.'] : []),
@@ -1063,8 +1160,8 @@ export class Runtime {
     if (held !== undefined && !isLost && await host.fs.exists(held.project_dir)) return `Its conversation is on this computer. Open it with /lumid:sessions ${id}`
     const there = isLost ? 'this computer' : plain(last?.machine, 60) || 'another computer'
     const summary = await this.savedSummary(id)
-    const cloud = await this.cloud?.status().catch(() => null) ?? null
-    if (cloud !== null && notes.claude_sessions.some(c => c.id === cloud.claude_session_id)) return `It is in the cloud. Bring it back on ${plain(cloud.machine, 60) || there} first: /lumid:sessions ${id}`
+    const cloud = (await this.cloud?.status().catch(() => null))?.all.find(s => notes.claude_sessions.some(c => c.id === s.claude_session_id))
+    if (cloud !== undefined) return `It is in the cloud. Bring it back on ${plain(cloud.machine, 60) || there} first: /lumid:sessions ${id}`
     const terminals = await this.need().call('GET', '/me/terminals').then(v => (v as { terminals?: Terminal[] }).terminals ?? [], () => [] as Terminal[])
     const open = terminals.find(t => t.ref === `experiment:${app.app}/${id}` && t.terminal_id !== this.terminalId)
 
@@ -1176,6 +1273,7 @@ export class Runtime {
     this.binding = binding
     this.lastSummary = 0 // a first summary at the next chance
     this.prsDue = 0
+    if (await this.readState() === 'busy') this.owe() // it was made for what Claude does right now
     void this.save(false)
     this.naming = this.nameIt().catch(() => {})
     await this.draw()
@@ -1299,6 +1397,7 @@ export class Runtime {
       const ended = /^status:.*$/m.test(spec) ? spec.replace(/^status:.*$/m, 'status: concluded') : `${spec.replace(/\n*$/, '\n')}status: concluded\n`
       return ws.commit([main, notes], { [`experiments/${b.experiment}.yaml`]: ended, [`notes/${b.experiment}.md`]: text }, `done: ${b.experiment}\n`)
     })
+    await this.cloud?.standby.endAll(b.ref)
     const preview = await this.runs?.stopPreview()
     if (this.runs?.preview === null) await this.reportNow()
     await this.host.store.delete(`bind:${this.sessionId}`)

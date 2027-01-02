@@ -25,7 +25,6 @@ test('another model\'s thinking goes, and the thread stays whole, also from one 
   expect(first[1].message.model).toBe('<synthetic>') // or Claude Code would go on with a model that this account may not have
   rows.take(said('4', '3', 'lumid-llm/deepseek', [thinking]))
   expect(read(rows.take(line({ type: 'user', uuid: '5', parentUuid: '4' })))[0].parentUuid).toBe('3')
-  expect(rows.model).toBe('lumid-llm/deepseek')
 })
 
 test('Claude\'s own thinking stays', () => {

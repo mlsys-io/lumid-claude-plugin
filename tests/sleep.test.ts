@@ -161,6 +161,21 @@ test('a failure is not paid for twice, and the list can say so', async () => {
   expect(w.compacts).toHaveLength(2)
 })
 
+test('its terminal went away in the middle: tried again, but not for ever', async () => {
+  const { w, deps, round } = world({ compact: 'fails' })
+  // The terminal is gone before it can write how it ended.
+  const run = deps.host.process.run
+  Object.assign(deps.host.process, { run: async (argv: readonly string[], init: never) => (argv[0] === 'gh' ? run(argv, init) : (w.compacts.push([...argv]), new Promise(() => {}))) })
+  const n = { ...emptyNotes('a', ''), updated_at: '2026-12-01T10:00:00Z' }
+  for (const times of [1, 2, 3, 3]) {
+    void round(new Sleeper(deps))
+    for (let i = 0; i < 200; i++) await Promise.resolve()
+    expect(w.compacts).toHaveLength(times)
+    w.now += 25 * 3_600_000
+    expect(await new Sleeper(deps).needsSummary('workspace', n)).toBe(times === 3)
+  }
+})
+
 test('the push was lost: the next hour uses the summary that is there', async () => {
   const { w, round } = world()
   w.isPushLost = true

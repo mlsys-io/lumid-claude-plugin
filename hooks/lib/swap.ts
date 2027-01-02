@@ -1,6 +1,7 @@
 // Opening another session in this terminal. The only input is a reference; everything else is looked up with our own token
 // and checked. A command shown to the person is printed, never run.
 import type { Taken } from './move'
+import { NotAsked } from './question'
 import { isCloneUrl, isUuid, parseRef, plain, quote } from './refs'
 
 export type Outcome = { status: 'done' | 'refused' | 'cancelled'; reason: string
@@ -137,7 +138,7 @@ export class Swapper {
     const me: Request = { key, stop: false, isLoading: false, from: null, left: '' }
     this.current = me
     try {
-      const outcome = await this.run(refText, me).catch(() => refused('Something went wrong, so nothing was opened.'))
+      const outcome = await this.run(refText, me).catch(error => refused(error instanceof NotAsked ? error.message : 'Something went wrong, so nothing was opened.'))
       if (outcome.status === 'done' || me.from === null || await this.goBack(me.from)) return outcome
       return { ...outcome, reason: `${outcome.reason} Your conversation is saved: /resume brings it back.` }
     } finally {

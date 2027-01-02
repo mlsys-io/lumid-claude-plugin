@@ -7,7 +7,8 @@ import type { Api } from './api'
 import { ApiError } from './api'
 import type { Code } from './clone'
 import { Cloner, join, QUIET } from './clone'
-import { ACTS, homeRows, NOTE, projectKey } from './cloud'
+import { homeRows, NOTE, projectKey } from './cloud'
+import { ACTS } from './cloud_code'
 import { GitError } from './git'
 import type { Host } from './host'
 import { isCloneUrl, isSlug, isUuid, plain } from './refs'
@@ -64,17 +65,9 @@ export function readLook(v: unknown): Look | null {
 
 /** Turns the rows of the chat's conversation into rows of one that was held here. Takes the file in pieces of whole lines. */
 export class Rows {
-  /** Rows that were left out, and the row before each. */
   private readonly gone = new Map<string, unknown>()
-  model = ''
 
   constructor(private readonly from: string, private readonly to: string, private readonly folders: readonly [string, string][], private readonly folder: string) {}
-
-  private before(id: unknown): unknown {
-    let at = id
-    while (typeof at === 'string' && this.gone.has(at)) at = this.gone.get(at)
-    return at
-  }
 
   private place(cwd: string): string {
     for (const [there, here] of this.folders) if (cwd === there || cwd.startsWith(`${there}/`)) return here + cwd.slice(there.length)
@@ -83,24 +76,10 @@ export class Rows {
 
   take(text: string): string {
     let out = ''
-    for (const line of homeRows(text, this.from, this.to, 'default').split('\n')) {
+    for (const line of homeRows(text, this.from, this.to, 'default', this.gone).split('\n')) {
       if (line === '') continue
       const row = JSON.parse(line) as Record<string, unknown>
-      for (const link of ['parentUuid', 'logicalParentUuid', 'leafUuid']) if (link in row) row[link] = this.before(row[link])
       if (typeof row.cwd === 'string') row.cwd = this.place(row.cwd)
-      const message = row.message as { model?: unknown; content?: unknown } | undefined
-      if (row.type === 'assistant' && typeof message?.model === 'string' && !message.model.startsWith('<')) {
-        this.model = message.model
-        if (!message.model.startsWith('claude-')) {
-          // Claude Code goes on with the model of the last answer, and the account of this terminal may not have that one.
-          message.model = '<synthetic>'
-          // Another model's thinking carries no signature that Claude accepts, and the whole conversation would be refused for it.
-          if (Array.isArray(message.content)) {
-            message.content = message.content.filter((b: { type?: unknown }) => b.type !== 'thinking' && b.type !== 'redacted_thinking')
-            if ((message.content as unknown[]).length === 0) { this.gone.set(String(row.uuid), row.parentUuid ?? null); continue }
-          }
-        }
-      }
       out += `${JSON.stringify(row)}\n`
     }
     return out

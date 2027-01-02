@@ -27,8 +27,9 @@ BASE = f"http://127.0.0.1:{PORT}"
 BARE = ROOT / "git" / "me" / "workspace.git"
 LOCK = threading.Lock()
 TERMINALS, REQUESTS, ANSWERS, WORK, FEEDBACK = {}, {}, {}, {}, []
-BOXES, JOBS = {}, {}
-MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "life": 8 * 3600, "role": "user", "old": False}
+BOXES, JOBS, REFUSED = {}, {}, []
+STANDBYS, PUTS = {}, []  # by conversation; what was said of them
+MODE = {"exposed": 0, "down": False, "slow_create": 0, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "refuse_start": False, "templates": ["common"], "full": [], "stall": "", "life": 8 * 3600, "role": "user", "old": False}
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = r"[a-z0-9][a-z0-9_-]{0,62}"
 STATES = {"idle", "busy", "waiting"}
@@ -150,9 +151,19 @@ class Handler(BaseHTTPRequestHandler):
                 if self.headers.get("Authorization") != f"Bearer {CLOUD['token']}" or not CLOUD["token"]:
                     return self.answer(401, {})
                 q = json.loads(body)
-                CLOUD["session"].update(state=q["state"], needs=q["needs"])
-                CLOUD["states"].append(q["state"])
+                CLOUD["session"].update(state=q["state"], needs=q["needs"], settings_off=bool(q.get("settings_off")))
+                CLOUD["states"].append(q["state"] + (", time up" if q.get("time_up") else ""))
                 return self.answer(200, {"next_state_sec": 60})
+        if u.path == "/api/v1/me/cloud-standby/exchange":  # the code, and nothing else
+            with LOCK:
+                code = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                s = next((s for s in STANDBYS.values() if s["_code"] == code), None)
+                if s is None:
+                    return self.answer(404, {})
+                if not s["session_id"] or CLOUD["token"]:
+                    return self.answer(202, {"wait_sec": 1})
+                s["_code"], CLOUD["token"] = "lc1.me." + uuid.uuid4().hex, "lm_pat_live_" + uuid.uuid4().hex
+                return self.answer(200, {"session": CLOUD["session"], "token": CLOUD["token"], "code": s["_code"], "next_state_sec": 60})
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self.answer(401, {"error": "token"})
         if u.path == "/mcp/":
@@ -238,6 +249,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/cloud-sessions" and method == "GET":
                 return self.answer(200, {"session": CLOUD["session"]})
             if path == "/cloud-sessions" and method == "POST":
+                if MODE["refuse_start"]:
+                    return self.answer(503, {})
                 if CLOUD["session"]:
                     return self.answer(409, {"session": CLOUD["session"]})
                 if set(body) != {"sandbox_id", "claude_session_id", "ref", "name", "machine"} or body["sandbox_id"] not in BOXES:
@@ -246,6 +259,30 @@ class Handler(BaseHTTPRequestHandler):
                 CLOUD["session"] = {"id": str(uuid.uuid4()), **body, "started_at": stamp(now), "ends_at": stamp(now + MODE["life"]), "state": "starting", "needs": "", "last_seen": stamp(now)}
                 CLOUD["token"] = "lm_pat_live_" + uuid.uuid4().hex
                 return self.answer(201, {"session": CLOUD["session"], "token": CLOUD["token"], "next_state_sec": 60})
+            if path == "/cloud-standby" and method == "GET":
+                return self.answer(200, {"standbys": [{k: v for k, v in s.items() if k != "_code"} for s in STANDBYS.values()]})
+            if m := re.fullmatch(rf"/cloud-standby/({UUID})(/seen)?", path):
+                old = STANDBYS.get(m[1])
+                if method == "PUT":
+                    PUTS.append({"conversation": m[1], **body})
+                    if set(body) != {"agreed", "sandbox_id", "name", "ref", "machine", "state", "synced", "new_code"} or body["state"] not in ("working", "waiting", "idle") or body["sandbox_id"] not in BOXES:
+                        return self.answer(400, {})
+                    if CLOUD["session"] and CLOUD["session"]["claude_session_id"] == m[1]:
+                        return self.answer(409, {"session": CLOUD["session"]})
+                    if old is None and not body["agreed"]:
+                        return self.answer(404, {})
+                    is_code = old is None or body["new_code"] or old["sandbox_id"] != body["sandbox_id"]
+                    s = STANDBYS[m[1]] = {"id": str(uuid.uuid4()), "starts": 0, "problem": "", "_code": "", **(old or {}), "claude_session_id": m[1], "session_id": "", **{k: body[k] for k in ("sandbox_id", "name", "ref", "machine", "state")}}
+                    if is_code:
+                        s["_code"] = "lc1.me." + uuid.uuid4().hex
+                    return self.answer(201 if old is None else 200, {"standby": s, **({"code": s["_code"]} if is_code else {})})
+                if old is None:
+                    return self.answer(404, {})
+                if method == "DELETE":
+                    del STANDBYS[m[1]]
+                    if CLOUD["session"] and CLOUD["session"]["id"] == old["session_id"]:
+                        CLOUD.update(session=None, token="")
+                return self.answer(200, {"ok": True, "sandbox_id": old["sandbox_id"]})
             if method == "DELETE" and path.startswith("/cloud-sessions/"):
                 if not CLOUD["session"] or path.rsplit("/", 1)[1] != CLOUD["session"]["id"]:
                     return self.answer(404, {})
@@ -302,15 +339,22 @@ class Handler(BaseHTTPRequestHandler):
         return self.answer(404, {"error": "not found"})
 
     def sandbox(self, tool, a):
+        if tool == "sandbox_create":
+            time.sleep(MODE["slow_create"])
         with LOCK:
             if tool == "sandbox_create":
+                if a["metadata"].get("cloud_session") and a["template"] not in MODE["templates"]:
+                    raise LookupError(f"unknown_template: no template \"{a['template']}\"")
+                if a["metadata"].get("cloud_session") and a["template"] in MODE["full"]:
+                    REFUSED.append(a["template"])
+                    raise LookupError("no_capacity: was not ready in time")
                 known = next((k for k, b in BOXES.items() if b["key"] == a["idempotency_key"]), None)
                 bid = known or f"box{len(BOXES):05}"
                 BOXES.setdefault(bid, {"key": a["idempotency_key"], "state": "running", "metadata": a["metadata"], "asked": a, "commands": [], "pieces": {}, "app": False})
                 (ROOT / "boxes" / bid).mkdir(parents=True, exist_ok=True)
                 return {"id": bid, "state": "running"}
             if tool == "sandbox_list":
-                return {"sandboxes": [{"id": k, "metadata": b["metadata"]} for k, b in BOXES.items() if b["state"] == "running"]}
+                return {"sandboxes": [{"id": k, "metadata": b["metadata"]} for k, b in BOXES.items() if b["state"] in ("running", "paused")]}
             bid = a["sandbox_id"]
             box = BOXES.get(bid)
             if box and box["metadata"].get("cloud_session"):
@@ -356,7 +400,11 @@ class Handler(BaseHTTPRequestHandler):
         """A session's sandbox. Its commands really run, with a home of its own; the project lies in that home too, since this is one machine."""
         home = ROOT / "boxes" / bid
         key = lambda p: re.sub(r"[^A-Za-z0-9]", "-", str(p))
-        into = lambda t: t.replace("/home/user", str(home)).replace(str(ROOT / "proj"), str(home / "top")).replace(key(ROOT / "proj"), key(home / "top"))
+        def into(t):
+            t = t.replace("/home/user", str(home)).replace("/opt/claude-code", str(ROOT / "opt"))
+            for here, there in (("proj", "top"), ("start", "start")):
+                t = t.replace(str(ROOT / here), str(home / there)).replace(key(ROOT / here), key(home / there))
+            return t
         if box["state"] in ("killed", "expired"):
             raise LookupError("not_found: no such sandbox")
         if tool == "sandbox_get":
@@ -373,7 +421,7 @@ class Handler(BaseHTTPRequestHandler):
         if box["state"] != "running":
             raise LookupError("sandbox_not_running: it is paused")
         if tool == "sandbox_set_timeout":
-            box["timeout"] = a["timeout_s"]
+            box.update(timeout=a["timeout_s"], longest=max(a["timeout_s"], box.get("longest", 0)))
             return {"state": "running"}
         if tool == "sandbox_write_file":
             if a["path"].split("/")[-2] == "up" and MODE["asleep_after"]:
@@ -392,7 +440,10 @@ class Handler(BaseHTTPRequestHandler):
             code = job["run"].poll()
             tail = (ROOT / f"{a['process_id']}.log").read_text(errors="replace")[-a.get("tail_bytes", 0):]
             return {"processes": [{"process_id": a["process_id"], "state": "running" if code is None else "exited", **({} if code is None else {"exit_code": code}), "log_tail": tail}]}
-        env = {"HOME": str(home), "PATH": f"{ROOT}/bin:{os.environ['PATH']}", "LANG": "C.UTF-8", "IS_SANDBOX": "1"}  # Claude Code refuses to skip permissions as root, which the CI is
+        if MODE["stall"] and MODE["stall"] in a["command"]:
+            (ROOT / "stalled").write_text(a["command"])
+            raise LookupError("rate_limited: later")  # asked again and again, so a terminal can be killed right before it
+        env = {"HOME": str(home), "PATH": f"{ROOT}/bin:{os.environ['PATH']}", "LANG": "C.UTF-8", "IS_SANDBOX": "1", "TMPDIR": str(home / "tmp")}  # Claude Code refuses to skip permissions as root, which the CI is
         box["commands"].append({"command": a["command"], "user": a.get("user"), "env": a.get("env"), "cwd": a.get("cwd")})
         script = "chown() { :; }\n" + into(a["command"])
         if not a.get("background"):
@@ -418,11 +469,19 @@ class Handler(BaseHTTPRequestHandler):
                 next(v for v in LOGINS.values() if v["code"] == q["code"])["state"] = q["state"]
             if what == "box":
                 BOXES[q["id"]].update(q["set"])
+            if what == "cloud":  # what lum.id does by itself: puts one to sleep, or forgets it
+                CLOUD["session"] = {**CLOUD["session"], **q} if q else None
+            if what == "start":  # lum.id found that the computer is gone
+                s = STANDBYS[q["conversation"]]
+                stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+                CLOUD.update(token="", session={"id": str(uuid.uuid4()), **{k: s[k] for k in ("sandbox_id", "claude_session_id", "ref", "name", "machine")}, "ends_at": stamp(time.time() + MODE["life"]), "state": "starting", "needs": "", "by_itself": True})
+                s["session_id"] = CLOUD["session"]["id"]
+                BOXES[s["sandbox_id"]].update(state="running", timeout=MODE["life"])
             if what == "chat":
                 CHATS.setdefault(q["id"], {"app": "", "memory": {}, "title": ""}).update(q["set"])
             if what == "mode":
                 MODE.update(q)
-            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "repos": REPOS, "chats": {k: c.get("told", []) for k, c in CHATS.items()}, "feedback": FEEDBACK, "logins": list(LOGINS.values()), "cloud": CLOUD["session"], "cloud_token": CLOUD["token"], "cloud_states": CLOUD["states"],
+            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "repos": REPOS, "refused": REFUSED, "standbys": STANDBYS, "puts": PUTS, "chats": {k: c.get("told", []) for k, c in CHATS.items()}, "feedback": FEEDBACK, "logins": list(LOGINS.values()), "cloud": CLOUD["session"], "cloud_token": CLOUD["token"], "cloud_states": CLOUD["states"],
                                      "boxes": {k: {n: v for n, v in b.items() if n != "pieces"} for k, b in BOXES.items()}})
 
     def serve_git(self, u, body):
@@ -485,12 +544,17 @@ class Handler(BaseHTTPRequestHandler):
         said = json.dumps(q["messages"])
         use = q.get("tools") and "ASKME" in said and "tool_result" not in said and "FAKE" not in said.rsplit("ASKME", 1)[1]
         asked = next(m for m in reversed(q["messages"]) if m["role"] == "user")["content"]
-        call = re.search(r"CALL (\w+) (\{.*?\})", asked if isinstance(asked, str) else " ".join(b.get("text", "") for b in asked)) if "tool_result" not in json.dumps(asked) else None
+        # One call after the other, each when the one before has its result.
+        words = lambda m: m["content"] if isinstance(m["content"], str) else " ".join(b.get("text", "") for b in m["content"])
+        said_at = max((i for i, m in enumerate(q["messages"]) if m["role"] == "user" and "tool_result" not in json.dumps(m["content"])), default=0)
+        calls = list(re.finditer(r"CALL (\w+) (\{.*?\})", words(q["messages"][said_at])))
+        done = sum("tool_result" in json.dumps(m["content"]) for m in q["messages"][said_at + 1:])
+        call = calls[done] if done < len(calls) else None
         if call and call[1] not in [t["name"] for t in q.get("tools") or []]:
             call = None
         use = use or call
         usage = {"input_tokens": 10, "output_tokens": 5}
-        message = {"id": f"msg_{uuid.uuid4().hex[:12]}", "type": "message", "role": "assistant", "model": q["model"], "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}
+        message = {"id": f"msg_{uuid.uuid4().hex[:12]}", "type": "message", "role": "assistant", "model": "deepseek-v4.1-flash" if self.path.startswith("/claude/") and MODE["role"] == "user" else q["model"], "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}
         if not q.get("stream"):
             return self.answer(200, {**message, "content": [{"type": "text", "text": text}], "stop_reason": "end_turn"})
         self.send_response(200)

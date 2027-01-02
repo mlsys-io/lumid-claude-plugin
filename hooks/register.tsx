@@ -41,7 +41,6 @@ export const register: Register = (on, options) => {
         delete: async key => { await $.store.delete(key) },
         claim: async (key, value, version) => (await $.store.set(key, value, { ifVersion: version })).isSet,
         take: async (key, version) => (await $.store.delete(key, { ifVersion: version })).isDeleted,
-        claim: async (key, value, version) => (await $.store.set(key, value, { ifVersion: version })).isSet,
         keys: () => $.store.keys(),
       },
       clock: {
@@ -112,7 +111,7 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', ($, e, next) => {
-    if (e.agentId === undefined) lumid?.turnEnded()
+    if (e.agentId === undefined) lumid?.turnEnded(e.reason)
     return next(e)
   })
 
@@ -173,9 +172,12 @@ export const register: Register = (on, options) => {
 
   // `/mcp__lumid__open experiment:…` is how a session goes on from saved notes in a new conversation or on another machine.
   // An MCP prompt is no `command.run`: it is heard as the submitted text.
-  on('prompt.submit', ($, e, next) => {
+  on('prompt.submit', async ($, e, next) => {
+    const refusal = await lumid?.refusal(e.text).catch(() => '') ?? ''
+    if (refusal !== '') return { drop: refusal }
     const opened = /^\/mcp__lumid__open\s+(\S+)\s*$/.exec(e.text.slice(0, 300))
     if (opened) lumid?.follow(opened[1] ?? '')
+    else lumid?.asked(e.text)
     const isTyped = (e.origin.kind === 'composer' || e.origin.kind === 'bridge') && e.command === undefined && e.isMeta !== true
     lumid?.heard(isTyped ? e.text : '')
     return next(e)

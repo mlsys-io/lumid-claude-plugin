@@ -10,6 +10,8 @@ import { exposed, Preview, PreviewError } from './preview'
 import type { Recipe, Step } from './recipe'
 import { EXAMPLE, FILE, parseRecipe, propose, RecipeError } from './recipe'
 import type { LastCheck } from './notes'
+import type { Question } from './question'
+import { NotAsked, shortNames } from './question'
 import { plain } from './refs'
 import type { Sandboxes } from './sandbox'
 
@@ -22,7 +24,7 @@ export type RunsDeps = {
   home: string
   /** What the preview belongs to: the Lumid session when there is one, else this conversation. */
   owners: () => string[]
-  ask: (question: string, options: string[]) => Promise<string>
+  ask: (question: Question, options: string[]) => Promise<string>
   /** Asked when a check starts: what keeps its result with the Lumid session it was started in. Null without one. */
   keeper: () => ((last: LastCheck) => Promise<void>) | null
   /** Something to show or to tell Lumid has changed. */
@@ -88,12 +90,14 @@ export class Runs {
     if (isNew || !agreed.includes(facts)) {
       const answer = await this.d.ask([
         `${kind === 'check' ? (steps.length === 1 ? 'Run this check in a Lumid sandbox?' : `Run these checks in ${steps.length} Lumid sandboxes?`) : 'Run this preview in a Lumid sandbox?'}`,
-        ...steps.map(s => `  ${s.name}: ${s.run}   (${s.size}${s.isDocker ? ', Docker' : ''}, at most ${s.minutes} min)`),
+        { rank: 1, full: steps.map(s => `  ${s.name}: ${s.run}   (${s.size}${s.isDocker ? ', Docker' : ''}, at most ${s.minutes} min)`).join('\n'),
+          short: `  ${shortNames(steps.map(s => s.name), 24)}. CAREFUL: read the commands above before you agree.` },
         `Sent there: ${sentWords(tree)}.`,
-        ...(tree.risky.length > 0 ? [`CAREFUL: ${tree.risky.length === 1 ? 'this file looks' : `these ${tree.risky.length} files look`} like holding a secret, and would be sent too: ${tree.risky.slice(0, 6).map(f => plain(f, 80)).join(', ')}${tree.risky.length > 6 ? ', ...' : ''}`] : []),
+        ...(tree.risky.length > 0 ? [{ rank: 2, full: `CAREFUL: ${tree.risky.length === 1 ? 'this file looks' : `these ${tree.risky.length} files look`} like holding a secret, and would be sent too: ${tree.risky.slice(0, 6).map(f => plain(f, 80)).join(', ')}${tree.risky.length > 6 ? ', ...' : ''}`,
+          short: `CAREFUL: ${tree.risky.length === 1 ? '1 file looks' : `${tree.risky.length} files look`} like holding a secret, and would be sent too.` }] : []),
         ...(kind === 'preview' ? ['Only somebody with the link can open it. The link is shown here and, for a Lumid session, to you in Studio.'] : []),
         `A sandbox is a machine at Lumid and uses your Lumid credit while it runs. ${isNew ? `The command is saved in ${FILE}, where you can edit it. ` : `The commands come from ${FILE}. `}You are asked again only when a command changes or another file looks like a secret.`,
-      ].join('\n'), [RUN, 'Cancel'])
+      ], [RUN, 'Cancel'])
       if (answer !== RUN) return 'Nothing was sent.'
       if (isNew) await host.fs.write(path, source)
       await host.store.set(key, [...agreed.filter(x => x !== facts), facts].slice(-20))
@@ -102,6 +106,7 @@ export class Runs {
   }
 
   private explain(error: unknown): string {
+    if (error instanceof NotAsked) return error.message
     if (error instanceof RecipeError) return `${error.message}. Nothing was sent.`
     if (error instanceof PreviewError) return error.message
     if (error instanceof GitError) return `That did not work: ${error.message}. Nothing was sent.`

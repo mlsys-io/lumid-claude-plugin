@@ -3,7 +3,7 @@
     "plugin": "npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && claude plugin validate . && claude plugin test .",
     "e2e": {
       "docker": true,
-      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 tests/e2e.py"
+      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 -I tests/talk_test.py && python3 tests/e2e.py"
     },
     "e2e-later-login": {
       "docker": true,
@@ -15,7 +15,9 @@
     },
     "e2e-cloud": {
       "docker": true,
-      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && { python3 tests/e2e.py --cloud & a=$!; python3 tests/e2e.py --cloud-again & b=$!; wait $a; r=$?; wait $b && exit $r; }"
+      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && { p=; for m in cloud cloud-again cloud-many cloud-safe cloud-sleep killed standby; do python3 tests/e2e.py --$m & p=\"$p $!\"; done; r=0; for i in $p; do wait $i || r=1; done; exit $r; }",
+      "minutes": 30,
+      "size": "c8m16"
     },
     "e2e-trouble-folder": {
       "docker": true,
