@@ -948,7 +948,7 @@ def killed(proj, other, b_id, machine):
     check("a killed terminal does not keep its session awake: it is summed up", bool(wait(lambda: compacted() == 1, 200)), spec()), kill(b)
     forget_look()
     b = fresh("b")
-    check("killed while it was summed up: the next terminal finishes it, without paying for it again", bool(wait(lambda: "slept_at" in spec(), 200)) and compacted() == 1, f"{compacted()} {spec()}")
+    check("killed while it was summed up: the next terminal tries once more", bool(wait(lambda: "slept_at" in spec(), 200)) and compacted() == 2, f"{compacted()} {spec()}")
     b.say("/lumid:sessions")
     check("the list says that it sleeps", b.shows(r"Asleep[\s\S]*tango", 15), b.screen()[-900:])
     no_hook_failed()

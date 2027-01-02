@@ -26,7 +26,9 @@ const TODAY = 'sleep:today'
 const NOW = 'sleep:now'
 const triedKey = (app: string, id: string) => `sleep:tried:${app}/${id}`
 
-type Tried = { state: string; at: number }
+/** `cut`: how often its terminal went away in the middle, so that nobody knows how it would have ended. Gone once it ended by itself. */
+type Tried = { state: string; at: number; cut?: number }
+const isWorthAgain = (t: Tried | undefined) => t?.cut !== undefined && t.cut < 3
 
 export type SleepDeps = {
   host: Host
@@ -153,7 +155,7 @@ export class Sleeper {
     const { lastAt, summary } = await readEnd(this.d.host, f.file)
     if (lastAt === '' || lastAt >= before) return false // also when its end cannot be read
     const tried = (await host.store.get(triedKey(app, f.id))) as Tried | undefined
-    if (tried?.state === `${f.row.id} ${lastAt}` && summary === null) return false // with one, its terminal was gone before it could save it
+    if (tried?.state === `${f.row.id} ${lastAt}` && summary === null && !isWorthAgain(tried)) return false // with one, its terminal was gone before it could save it
     const prs = work?.prs ?? []
     if (prs.some(p => ['open', 'draft'].includes(p.state) || ['running', 'waiting'].includes((p as { delivery?: { state?: string } | null }).delivery?.state ?? ''))) return false
     const mine = new Map<string, { branches: Set<string>; numbers: Set<number> }>()
@@ -178,9 +180,11 @@ export class Sleeper {
     const { host } = d
     const first = await readEnd(this.d.host, f.file)
     const key = triedKey(app, f.id)
-    // Written before it is tried: whatever goes wrong, the same state is not paid for twice.
-    await host.store.set(key, { state: `${f.row.id} ${first.lastAt}`, at: await host.clock.now() } satisfies Tried)
-    const summary = first.summary ?? await compact(host, f.row.id, f.row.project_dir, f.file)
+    const before = (await host.store.get(key)) as Tried | undefined
+    // Written before it is tried: whatever goes wrong, the same state is not paid for again and again.
+    const tried: Tried = { state: `${f.row.id} ${first.lastAt}`, at: await host.clock.now() }
+    await host.store.set(key, { ...tried, cut: (before?.state === tried.state ? before.cut ?? 0 : 0) + 1 } satisfies Tried)
+    const summary = first.summary ?? await compact(host, f.row.id, f.row.project_dir, f.file).catch(async error => { await host.store.set(key, tried); throw error })
     if (await this.isOpen(app, f)) { await host.store.delete(key); return }
     const text = await renderSummary(t => host.session.redact(t), summary, f.row.id)
     try {
@@ -216,7 +220,7 @@ export class Sleeper {
   /** Sessions that should be asleep and are not, because no summary could be made on this computer. */
   async needsSummary(app: string, n: Notes): Promise<boolean> {
     const tried = (await this.d.host.store.get(triedKey(app, n.experiment))) as Tried | undefined
-    return tried !== undefined && n.updated_at < new Date(tried.at).toISOString() && !(await this.isBusy(app, n.experiment))
+    return tried !== undefined && !isWorthAgain(tried) && n.updated_at < new Date(tried.at).toISOString() && !(await this.isBusy(app, n.experiment))
   }
 }
 
