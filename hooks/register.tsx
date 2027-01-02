@@ -41,6 +41,7 @@ export const register: Register = (on, options) => {
         delete: async key => { await $.store.delete(key) },
         claim: async (key, value, version) => (await $.store.set(key, value, { ifVersion: version })).isSet,
         take: async (key, version) => (await $.store.delete(key, { ifVersion: version })).isDeleted,
+        claim: async (key, value, version) => (await $.store.set(key, value, { ifVersion: version })).isSet,
         keys: () => $.store.keys(),
       },
       clock: {
@@ -68,6 +69,7 @@ export const register: Register = (on, options) => {
         clear: () => $.session.load({ messages: [] }),
         load: id => $.session.load({ id }),
         begin: note => $.session.load({ messages: [{ role: 'user', text: note, toolUses: [] }] }),
+        note: async text => { await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }) },
       },
       updates: {
         settings: source => (source === undefined ? $.settings.read() : $.settings.read({ source })),

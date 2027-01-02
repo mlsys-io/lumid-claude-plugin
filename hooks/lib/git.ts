@@ -6,6 +6,8 @@ import type { Notes } from './notes'
 import { emptyNotes, fit, mergeNotes, parseNotes, renderBody, renderHeader, renderNotes } from './notes'
 import { assertClean } from './secrets'
 import { isSlug } from './refs'
+import type { Spec } from './summary'
+import { readSpecs } from './summary'
 
 const ID = { GIT_AUTHOR_NAME: 'Lumid plugin', GIT_AUTHOR_EMAIL: 'claude-code@lum.id', GIT_COMMITTER_NAME: 'Lumid plugin', GIT_COMMITTER_EMAIL: 'claude-code@lum.id' }
 
@@ -96,6 +98,12 @@ export class Workspace {
       const m = l.startsWith(`${commit}:`) ? /^([^:]+):(.*)$/.exec(l.slice(commit.length + 1)) : null
       return m === null ? [] : [{ path: m[1] ?? '', line: m[2] ?? '' }]
     })
+  }
+
+  /** Status and time of falling asleep of every experiment, in one call. */
+  async specs(commit: string): Promise<Map<string, Spec>> {
+    // It answers 1 when no file has such a line.
+    return readSpecs(await this.git(['grep', '-E', '^(status|slept_at):', commit, '--', 'experiments/']).catch(() => ''))
   }
 
   /** One commit on top of `parents[0]` with these files changed; null takes a file away. */

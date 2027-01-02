@@ -408,7 +408,17 @@ class Handler(BaseHTTPRequestHandler):
         last = q["messages"][-1]["content"]
         last = last if isinstance(last, str) else " ".join(b.get("text", "") for b in last)
         slow = False
-        if "You keep the working notes" in system:
+        asked = json.dumps(q["messages"][-3:])
+        if "<summary>" in asked and "Do NOT call any tools" in asked:  # /compact
+            said = json.dumps(q["messages"])
+            with LOCK, open(ROOT / "compact.log", "a") as f:
+                f.write(json.dumps({"said": said, "tools": [t["name"] for t in q.get("tools") or []]}) + "\n")
+            if "FOXTROT" in said:
+                return self.answer(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}})
+            slow = True
+            word = re.search(r"([A-Z]{5,}) question", said)
+            text = f"<summary>Summary of {word[1] if word else 'nothing'}: the next step is to paint it. The password is {'hunter2-' + 'planted'} and the key is {'gh' + 'p_' + 'FaKe1234567890abcdefGHIJKLmnop'}.</summary>"
+        elif "You keep the working notes" in system:
             with LOCK, open(ROOT / "model.log", "a") as f:
                 f.write(last + "\n=====\n")
             kept = [line[2:] for line in last.split("## Done")[1].split("## Next")[0].split("\n") if line.startswith("- ")]

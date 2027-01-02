@@ -74,4 +74,46 @@ export class GitHub {
     }
     return isAnswered ? [...found.values()].slice(-10) : null
   }
+
+  private async list(args: string[]): Promise<Record<string, unknown>[] | null> {
+    const out = await this.gh(args)
+    try {
+      const v: unknown = out === null ? null : JSON.parse(out)
+      return Array.isArray(v) ? v as Record<string, unknown>[] : null
+    } catch { return null }
+  }
+
+  /** The open pull requests of a repository. Null when gh could not answer, or there are more than it was asked for. */
+  async open(repo: string): Promise<{ number: number; branch: string }[] | null> {
+    const MAX = 500
+    const all = await this.list(['pr', 'list', '--repo', repo, '--state', 'open', '--limit', String(MAX), '--json', 'number,headRefName'])
+    return all === null || all.length >= MAX ? null : all.map(p => ({ number: Number(p.number), branch: String(p.headRefName) }))
+  }
+
+  /** What happened in a repository since a time: its pull requests of these branches and numbers, releases, and commits on its default branch (100 stands for more). */
+  async since(repo: string, branches: readonly string[], numbers: readonly number[], at: string): Promise<{ prs: { number: number; state: string; branch: string }[]; releases: string[]; commits: number } | null> {
+    const FEW = 'number,state,headRefName'
+    const own = [...new Set(branches)].filter(b => b !== '' && b !== 'main' && b !== 'master')
+    const [commits, releases, ...lists] = await Promise.all([
+      this.gh(['api', `repos/${repo}/commits?since=${encodeURIComponent(at)}&per_page=100`, '--jq', 'length']),
+      this.gh(['api', `repos/${repo}/releases?per_page=30`, '--jq', '.[] | select(.draft | not) | "\\(.published_at) \\(.tag_name)"']),
+      ...own.map(b => this.list(['pr', 'list', '--repo', repo, `--head=${b}`, '--state', 'all', '--limit', '3', '--json', FEW])),
+    ])
+    if (commits === null || !/^\d+\s*$/.test(commits)) return null
+    const prs = new Map<number, { number: number; state: string; branch: string }>()
+    const add = (p: Record<string, unknown>) => {
+      const state = String(p.state).toLowerCase()
+      if (typeof p.number === 'number' && ['open', 'closed', 'merged'].includes(state)) prs.set(p.number, { number: p.number, state, branch: String(p.headRefName) })
+    }
+    for (const list of lists) list?.forEach(add)
+    for (const n of [...new Set(numbers)].slice(-10)) {
+      if (prs.has(n)) continue
+      try { add(JSON.parse(await this.gh(['pr', 'view', String(n), '--repo', repo, '--json', FEW]) ?? 'null') ?? {}) } catch { /* not there any more */ }
+    }
+    return {
+      prs: [...prs.values()].sort((a, b) => a.number - b.number),
+      releases: (releases ?? '').split('\n').map(l => l.split(' ')).filter(([when = '', tag = '']) => when > at && /^[A-Za-z0-9][A-Za-z0-9._+/-]{0,60}$/.test(tag)).map(([, tag = '']) => tag),
+      commits: Number(commits),
+    }
+  }
 }
