@@ -196,7 +196,7 @@ words it is told to continue with the next steps. Leave the computer on until th
 - Claude's memory of the project. Notes that look like holding a key stay here.
 
 Your logins, settings, MCP servers, background commands and the output files of earlier subagents stay here. The only login in the sandbox is made for that one
-session: it can use the model through Lumid and nothing else, and ends with the session. Claude there cannot push. Submodules and Git LFS files are not sent, only their references.
+session: it is for the model. Until Lumid's next release it also opens your own apps, data and jobs at Lumid, never anybody else's. It ends with the session. Claude there cannot push. Submodules and Git LFS files are not sent, only their references.
 Lumid keeps a record of what runs in the sandbox and of what Claude is asked and answers there, for 30 days unless you changed that. You and Lumid's admins can read it.
 
 - **Who answers there:** for Lumid admins, the Claude model you use here. For everybody else it is DeepSeek, an open model that Lumid runs, and not Claude: Lumid gives real Claude models to its admins only. It is slower, and weaker at hard work. The question says which one it will be.
