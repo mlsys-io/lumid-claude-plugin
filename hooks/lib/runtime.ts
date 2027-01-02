@@ -693,9 +693,10 @@ export class Runtime {
       if (this.cloud !== null && this.failures === 0 && !this.swapper.isPending && id === this.sessionId) {
         const { standby } = this.cloud
         const doing = DOING[await this.readState()]
+        standby.isOver = async b => (await this.base()).sessions.find(s => s.id === b.experiment)?.isActive === false
         void standby.look(id, doing, this.quietSince, this.copiedFor !== this.quietSince)
         if (doing !== 'working' && now - this.quietSince > 150_000) this.copiedFor = this.quietSince
-        void standby.check(now, async b => (await this.base()).sessions.find(s => s.id === b.experiment)?.isActive === false).catch(() => {})
+        void standby.check(now).catch(() => {})
       }
       if (this.isWakeDue && this.failures === 0) void this.wakeUp()
       void this.sleeper?.look()

@@ -63,7 +63,10 @@ export function standbyWords(name: string, what: readonly Part[], terms: readonl
 }
 
 export class Standby {
-  private isCopying = false
+  /** `sandbox`: the new one, while nobody else knows of it. */
+  private copying: { conversation: string; isStopped: boolean; sandbox: string } | null = null
+  /** Whether the session is finished or asleep, as the app has it. */
+  isOver: (binding: Binding) => Promise<boolean> = async () => false
   /** The question which one goes on, while it is open. */
   asking: Promise<string> | null = null
   private laterUntil = 0
@@ -81,8 +84,12 @@ export class Standby {
 
   /** What is written is the newest record with these changes: the person can have ended it meanwhile, and then it stays ended. */
   private async change(conversation: string, to: Partial<Stand>): Promise<void> {
-    const s = await this.of(conversation)
-    if (s !== null) await this.d.host.store.set(standKey(conversation), { ...s, ...to } satisfies Stand)
+    const { store } = this.d.host
+    for (let i = 0; i < 20; i++) {
+      const { value, version } = await store.held(standKey(conversation))
+      if (value === undefined || value === null || await store.claim(standKey(conversation), { ...(value as Stand), ...to } satisfies Stand, version)) return
+    }
+    throw new SandboxError('', 'the note of the copy could not be written')
   }
 
   /** Lumid's own list; null when it has none of this yet. */
@@ -107,8 +114,11 @@ export class Standby {
   async end(conversation: string): Promise<boolean> {
     const { store } = this.d.host
     const s = await this.of(conversation)
+    const making = this.copying?.conversation === conversation ? this.copying : null
+    if (making !== null) making.isStopped = true // it cleans up after itself; only the sandbox goes at once
     if (s === null) return false
     await store.delete(standKey(conversation))
+    if (making !== null && making.sandbox !== '') await this.d.boxes.kill(making.sandbox, 1).catch(() => {})
     const isAway = (await this.cloud.sent(conversation)) !== null // then the sandbox holds work that is nowhere else
     const bin = { id: '', sandbox: isAway ? '' : s.sandbox, after: 0, standby: conversation, ...(isAway || s.sent === null ? {} : { conversation, tops: (s.sent.repos ?? []).map(r => r.top) }) }
     await store.set(binKey(bin.sandbox || conversation), bin)
@@ -119,20 +129,20 @@ export class Standby {
   async endAll(ref: string): Promise<void> { for (const s of await this.all()) if (s.binding.ref === ref) await this.end(s.conversation) }
 
   /** Once an hour: those that were stopped in Studio, and those whose session is finished or asleep. */
-  async check(now: number, isOver: (binding: Binding) => Promise<boolean>): Promise<void> {
+  async check(now: number): Promise<void> {
     if (now < this.checkDue) return
     this.checkDue = now + 3_600_000
     const all = await this.all()
     if (all.length === 0) return
     const list = await this.list()
     for (const s of all) {
-      if (await isOver(s.binding)) await this.end(s.conversation)
+      if (await this.isOver(s.binding)) await this.end(s.conversation)
       else if (list !== null && !s.isNew && s.sandbox !== '' && !list.some(x => x.claude_session_id === s.conversation)) await this.stopped(s)
     }
   }
 
   private async stopped(s: Stand): Promise<void> {
-    await this.end(s.conversation)
+    if (!(await this.end(s.conversation))) return
     this.d.host.log(`${s.binding.experiment} does not go on by itself any more: that was stopped at Lumid. To have it again: /lumid:sessions send`)
   }
 
@@ -155,21 +165,26 @@ export class Standby {
   async look(conversation: string, doing: Doing, quietSince: number, isDirty: boolean): Promise<void> {
     const { host } = this.d
     const s = await this.of(conversation)
-    if (s === null || this.isCopying || this.asking !== null || this.cloud.isSending) return
+    if (s === null || this.copying !== null || this.asking !== null || this.cloud.isSending) return
     const now = await host.clock.now()
     const isQuiet = doing !== 'working' && isDirty && now - quietSince >= QUIET
     if (s.at !== 0 && !isQuiet && now - s.at < EVERY) return
-    this.isCopying = true
-    try { await this.copy(s, doing) } catch (error) {
+    this.copying = { conversation, isStopped: false, sandbox: '' }
+    try { await this.copy(s, doing, this.copying) } catch (error) {
       host.log(`the copy of ${s.binding.experiment} was not brought up to date: ${error instanceof Error ? error.message : 'unknown'}`, 'debug')
       await this.change(conversation, { at: now - EVERY + 60_000 }) // once more in a minute
-    } finally { this.isCopying = false }
+    } finally { this.copying = null }
   }
 
-  private async copy(s: Stand, doing: Doing): Promise<void> {
+  private async copy(s: Stand, doing: Doing, me: { isStopped: boolean; sandbox: string }): Promise<void> {
     const { d, cloud } = this
     const { host, boxes } = d
     const { conversation, binding } = s
+    const isStopped = () => me.isStopped
+    // Another terminal can stop it too, so this is looked up with every beat.
+    const look = (what: string) => { void this.of(conversation).then(now => { me.isStopped ||= now === null }, () => {}); return what }
+    // Lumid may have heard of the end before it heard of the copy, so it hears of the end once more. Work that Claude did there is kept.
+    const drop = async (it: string) => { if (await cloud.sent(conversation) === null) await cloud.forgetBox(it, p) }
     if (await cloud.sent(conversation) !== null || await cloud.isHeld(s.sandbox || conversation)) return
     const g = await cloud.gather(conversation, binding)
     if ('no' in g || (await host.session.id()) !== conversation) return
@@ -197,16 +212,19 @@ export class Standby {
     }
     if (box === '') {
       const key = crypto.randomUUID()
-      await cloud.beating(() => conversation, () => cloud.beating(() => box || key, async () => {
+      await cloud.beating(() => look(conversation), () => cloud.beating(() => box || key, async () => {
         try {
-          const sent = await cloud.copyOut(p, key, id => { box = id })
-          if (await this.of(conversation) === null) throw new SandboxError('', 'it was stopped meanwhile')
+          await this.assertWanted(conversation)
+          const sent = await cloud.copyOut(p, key, isStopped, id => { box = me.sandbox = id })
+          await this.assertWanted(conversation)
+          await cloud.copyBin(box, p)
           if (!(await this.report({ ...s, sandbox: box, isCodeThere: false }, doing, true))) throw new SandboxError('', 'Lumid did not take it')
           await this.change(conversation, { sandbox: box, sent, trees, seen })
+          await this.assertWanted(conversation) // from here on, whoever ends it knows the sandbox
           await host.store.delete(binKey(box))
           await this.rest({ ...s, sandbox: box })
         } catch (error) {
-          if (box !== '' && (await this.of(conversation))?.sandbox !== box) await cloud.forgetBox(box, p)
+          if (box !== '' && (await this.of(conversation))?.sandbox !== box) await drop(box)
           throw error
         }
       }))
@@ -215,14 +233,15 @@ export class Standby {
     }
     // Lumid is asked first: Claude may work there, or the person may have stopped this elsewhere.
     if (!(await this.report(s, doing, false))) return
-    await cloud.beating(() => box, async () => {
+    await cloud.beating(() => look(box), async () => {
       await cloud.awaken(box, AWAKE)
       await cloud.putRunner(box)
-      const put = (isWhole: boolean) => cloud.copyChanges(p, box, isWhole ? null : s.sent, next => this.change(conversation, { next }))
-      const sent = await put(false).catch(error => { if (error instanceof GitError || (error instanceof SandboxError && error.code === 'failed')) return put(true); throw error })
+      const put = (isWhole: boolean) => cloud.copyChanges(p, box, isWhole ? null : s.sent, isStopped, next => this.change(conversation, { next }))
+      const sent = await put(false).catch(error => { if (!me.isStopped && (error instanceof GitError || (error instanceof SandboxError && error.code === 'failed'))) return put(true); throw error })
       await this.change(conversation, { sent, next: undefined, trees, seen })
       if (await this.report(s, doing, true)) await this.rest(s)
-    })
+      await this.assertWanted(conversation)
+    }).catch(async error => { if (await this.of(conversation) === null) await drop(box); throw error })
   }
 
   /** The small program waits in the copy, and the copy sleeps again. */
@@ -233,12 +252,18 @@ export class Standby {
     await this.change(conversation, { at: await host.clock.now(), held: [] })
   }
 
+  private async assertWanted(conversation: string): Promise<void> {
+    if (await this.of(conversation) === null) throw new SandboxError('', 'it was stopped meanwhile')
+  }
+
   /** Tells Lumid of the copy. False when nothing may be copied now. */
   private async report(s: Stand, doing: Doing, synced: boolean): Promise<boolean> {
     const { api, boxes, machine } = this.d
     const { conversation, binding, sandbox } = s
     const isNew = s.isNew && synced
+    if (isNew && await this.isOver(binding).catch(() => false)) await this.end(conversation)
     if (synced && !s.isCodeThere) await this.change(conversation, { isCodeThere: false })
+    await this.assertWanted(conversation)
     try {
       const answer = (await api().call('PUT', `/me/cloud-standby/${conversation}`, {
         agreed: isNew, sandbox_id: sandbox, name: binding.experiment, ref: binding.ref, machine: machine(), state: doing, synced, new_code: synced && !s.isCodeThere,
@@ -264,7 +289,7 @@ export class Standby {
   async tell(conversation: string, doing: Doing): Promise<void> {
     const s = await this.of(conversation)
     const now = await this.d.host.clock.now()
-    if (s === null || s.sandbox === '' || s.said === doing || this.isCopying || s.isNew || this.asking !== null || now < Math.max(this.laterUntil, this.tellDue)) return
+    if (s === null || s.sandbox === '' || s.said === doing || this.copying !== null || s.isNew || this.asking !== null || now < Math.max(this.laterUntil, this.tellDue)) return
     this.tellDue = now + 30_000 // not at every heartbeat, when it is not taken
     if (await this.report(s, doing, false)) this.tellDue = 0
   }

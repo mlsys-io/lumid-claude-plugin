@@ -29,7 +29,7 @@ LOCK = threading.Lock()
 TERMINALS, REQUESTS, ANSWERS, WORK, FEEDBACK = {}, {}, {}, {}, []
 BOXES, JOBS, REFUSED = {}, {}, []
 STANDBYS, PUTS = {}, []  # by conversation; what was said of them
-MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "refuse_start": False, "templates": ["common"], "full": [], "stall": "", "life": 8 * 3600, "role": "user", "old": False}
+MODE = {"exposed": 0, "down": False, "slow_create": 0, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "refuse_start": False, "templates": ["common"], "full": [], "stall": "", "life": 8 * 3600, "role": "user", "old": False}
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = r"[a-z0-9][a-z0-9_-]{0,62}"
 STATES = {"idle", "busy", "waiting"}
@@ -339,6 +339,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.answer(404, {"error": "not found"})
 
     def sandbox(self, tool, a):
+        if tool == "sandbox_create":
+            time.sleep(MODE["slow_create"])
         with LOCK:
             if tool == "sandbox_create":
                 if a["metadata"].get("cloud_session") and a["template"] not in MODE["templates"]:

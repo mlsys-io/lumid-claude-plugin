@@ -28,6 +28,7 @@ import type { Outcome } from './swap'
 export const HOURS = 8
 const KEPT = 30 * 24 * 3600 // seconds a paused sandbox is kept: the most there is
 const SENDING = 45 * 60_000
+const MAKING = 8 * 60_000 // the longest that a sandbox takes to be there after it was asked for
 const MOST = 200 * CHUNK // 105 MB packed
 const MOST_TALK = 500_000_000
 const PIECE = 180_000 // one sandbox_read_file, with room to spare
@@ -427,7 +428,9 @@ export class Cloud {
     if (answer === NOT_BY_ITSELF) { await this.standby.end(conversation); return `${binding.experiment} does not go on by itself any more. Its copy in the cloud is deleted.` }
     if (answer === BY_ITSELF) {
       const { lines } = this.terms(mode, { ...facts, canSkip: false }, who)
-      if (await d.ask(standbyWords(binding.experiment, what, lines), [YES, 'Cancel']) !== YES) return 'Nothing was sent.'
+      const agreed = await d.ask(standbyWords(binding.experiment, what, lines), [YES, 'Cancel'])
+      if (agreed === 'Cancel' && await this.standby.end(conversation)) return `Nothing was sent, and ${binding.experiment} does not go on by itself any more. Its copy in the cloud is deleted.`
+      if (agreed !== YES) return 'Nothing was sent.'
       await this.standby.agree({ ...g, workspace: workspace.files, conversation, binding, model, mode, say, skips: false, isCompacted: false })
       return `From now on ${binding.experiment} goes on in the cloud by itself when this computer is gone. The first copy is made now; you can go on working.`
     }
@@ -531,19 +534,19 @@ export class Cloud {
   // ---- a copy that waits, in which nothing is started
 
   /** The first one, in a sandbox of its own. */
-  async copyOut(p: Parcel, key: string, made: (id: string) => void): Promise<Sent> {
+  async copyOut(p: Parcel, key: string, isStopped: () => boolean, made: (id: string) => void): Promise<Sent> {
     let box = ''
-    await this.ready(p, key, () => false, id => { box = id; made(id) })
+    await this.ready(p, key, isStopped, id => { box = id; made(id) })
     return this.inFolder(async dir => {
       const [talk, code] = await Promise.all([this.packTalk(p.file, dir), this.code.pack(p.repos, p.conversation, dir), this.packTexts(p, dir)])
       const files = [...TEXTS, ...code]
-      await this.upload(box, dir, files, () => false)
-      return (await this.setUp(p, box, talk, files, () => false)).sent
+      await this.upload(box, dir, files, isStopped)
+      return (await this.setUp(p, box, talk, files, isStopped)).sent
     })
   }
 
   /** What changed since `last`, or everything again when that is null. The sandbox looks at all of it first, and then puts it in place at once. */
-  async copyChanges(p: Parcel, box: string, last: Sent | null, next: (sent: Sent) => Promise<void>): Promise<Sent> {
+  async copyChanges(p: Parcel, box: string, last: Sent | null, isStopped: () => boolean, next: (sent: Sent) => Promise<void>): Promise<Sent> {
     const { boxes, host } = this.d
     return this.inFolder(async dir => {
       const was = last !== null && (await this.sha(p.file, last.size)) === last.sha ? last.size : 0
@@ -552,20 +555,25 @@ export class Cloud {
       const { sent, job } = await this.note(p, box, talk)
       if ((sent.repos ?? []).some(r => !last?.repos?.some(l => l.top === r.top))) await this.places(box, p)
       await boxes.run(box, `cd ${FOLDER} && rm -rf up next && mkdir next`)
-      await this.upload(box, dir, files, () => false)
+      await this.upload(box, dir, files, isStopped)
       await boxes.write(box, `${FOLDER}/next/job.json`, JSON.stringify({ ...job, id: '', ends: 0, from: was }), { mode: '0600' })
       await boxes.write(box, `${FOLDER}/next/home.json`, base64(JSON.stringify(sent)), { isBase64: true, mode: '0600' })
       await next(sent)
-      await this.job(box, `set -e; umask 077; cd ${FOLDER}; for f in ${files.join(' ')}; do cat up/$f.* > next/$f; done; rm -rf up; ${RUNNER} sync`, 10, () => false)
+      await this.job(box, `set -e; umask 077; cd ${FOLDER}; for f in ${files.join(' ')}; do cat up/$f.* > next/$f; done; rm -rf up; ${RUNNER} sync`, 10, isStopped)
       await host.store.set(beatKey(box), await host.clock.now())
       return sent
     })
   }
 
-  async forgetBox(box: string, p: Parcel): Promise<void> {
-    await this.forget(p.conversation, box)
-    await this.code.forget(p.repos.map(r => r.top), p.conversation)
+  /** Before Lumid hears of this copy: whoever finds it unfinished ends it there too, unless the person still wants one. */
+  async copyBin(box: string, p: Parcel): Promise<Bin> {
+    const { store } = this.d.host
+    const bin: Bin = { id: '', after: 0, ...((await store.get(binKey(box))) as Bin | undefined), sandbox: box, standby: p.conversation, conversation: p.conversation, tops: p.repos.map(r => r.top) }
+    await store.set(binKey(box), bin)
+    return bin
   }
+
+  async forgetBox(box: string, p: Parcel): Promise<void> { await this.empty(await this.copyBin(box, p)) }
 
   /** The person said that the one in the cloud goes on, so nobody asks again. */
   bringNow(conversation: string, ref: string): void { this.agreedToBring = conversation; this.d.open(ref) }
@@ -576,6 +584,7 @@ export class Cloud {
 
   private async ready(p: Parcel, key: string, isStopped: () => boolean, made: (id: string) => void): Promise<void> {
     const { boxes, host } = this.d
+    if (isStopped()) throw new Stopped()
     const bin = { id: '', sandbox: '', after: (await host.clock.now()) + SENDING, key, beats: true, conversation: p.conversation, tops: p.repos.map(r => r.top) } satisfies Bin
     await host.store.set(binKey(key), bin)
     const make = (template: string, again: string) => boxes.create({
@@ -902,12 +911,15 @@ export class Cloud {
   async empty(bin: Bin): Promise<void> {
     const { boxes, host } = this.d
     const made = bin.sandbox !== '' ? [bin.sandbox] : bin.key === undefined ? [] : await boxes.labelled('cloud_key', bin.key)
+    // Whoever asked for it may have gone before it was there.
+    if (made.length === 0 && bin.key !== undefined && (await host.clock.now()) < bin.after - SENDING + MAKING) return
+    const isWanted = bin.standby !== undefined && (await this.standby.of(bin.standby)) !== null // agreed again since
     // Its terminal may have gone before it could write down what Lumid answered.
     const id = bin.id || (made[0] === undefined ? '' : (await this.there(made[0]))?.id ?? '')
     // Both at once: for some seconds Lumid may still take the token of a session that has ended.
-    const done = await Promise.allSettled([id === '' ? null : this.endRecord(id), bin.standby === undefined ? null : this.endStandby(bin.standby), ...made.map(box => boxes.kill(box, 2))])
+    const done = await Promise.allSettled([id === '' ? null : this.endRecord(id), bin.standby === undefined || isWanted ? null : this.endStandby(bin.standby), ...made.map(box => boxes.kill(box, 2))])
     if (!done.every(r => r.status === 'fulfilled')) return
-    if (bin.conversation !== undefined) await this.code.forget(bin.tops ?? [], bin.conversation)
+    if (bin.conversation !== undefined && !isWanted) await this.code.forget(bin.tops ?? [], bin.conversation)
     await host.store.delete(binKey(bin.sandbox || bin.key || bin.id || bin.standby || ''))
   }
 

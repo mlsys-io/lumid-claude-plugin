@@ -947,6 +947,26 @@ def killed(proj, other, b_id, machine):
     check("killed before it went on there: what is there is kept", b.shows("bravo did not go on in the cloud, because this computer went away first", 150) and ctl("state")["boxes"][k]["state"] == "running" and ctl("state")["boxes"][k]["timeout"] == 60, b.screen()[-900:])
     b.say("/lumid:sessions bravo"), b.choose("Bring it back here")
     check("and comes home", b.shows("bravo is back from the cloud", 60) and (work / "lib/only-there.txt").exists(), b.screen()[-1500:])
+
+    # A copy that waits is stopped while it is made, and right then the terminal is killed. Later the session is finished in the same moment.
+    registered = lambda: ctl("state")["standbys"]
+    last = lambda: list(ctl("state")["boxes"].values())[-1]
+    def agree():
+        time.sleep(1.5), b.say("/lumid:sessions send"), b.choose("Move bravo to the cloud", down=2), b.choose("Yes, until it is finished")
+    wait(lambda: boxes() == [], 60)
+    n, puts = len(ctl("state")["boxes"]), len(ctl("state")["puts"])
+    ctl("mode", slow_create=70, templates=["claude-code"]), agree(), b.shows("The first copy is made now", 10), time.sleep(12)
+    b.say("/lumid:sessions send"), b.choose("Move bravo to the cloud", down=2)
+    check("stopped while its sandbox is asked for", b.shows("does not go on by itself any more", 15) and len(ctl("state")["boxes"]) == n, b.screen()[-900:])
+    kill(b), ctl("mode", slow_create=0)
+    b = fresh("b")
+    check("killed right then: the next terminal ends the sandbox that came later", bool(wait(lambda: len(ctl("state")["boxes"]) == n + 1, 90)) and bool(wait(lambda: last()["state"] == "killed", 200)), json.dumps(last()["state"]))
+    b.say("/lumid:sessions bravo"), b.shows("only-there|first words", 20)
+    (S / "stalled").unlink(missing_ok=True), ctl("mode", stall="npm install"), agree(), wait(lambda: (S / "stalled").exists(), 40)
+    b.say("/lumid:done"), b.choose("Finish the Lumid session")
+    check("finished while it is copied: the sandbox goes, and Lumid never heard of it", b.shows("Finished bravo", 30) and bool(wait(lambda: last()["state"] == "killed", 20)), b.screen()[-900:])
+    ctl("mode", stall=""), time.sleep(15)
+    check("also not later", not registered() and len(ctl("state")["puts"]) == puts and boxes() == [] and bool(wait(lambda: refs() == "", 20)), f"{registered()} {boxes()} {refs()}")
     b.say("/exit"), wait(lambda: not b.alive(), 10)
 
     # While a session is put to sleep. It goes by the last use in the conversation, not by how its terminal ended.
