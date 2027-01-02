@@ -1,6 +1,6 @@
 """End to end: the real Claude Code in tmux, with a throwaway home, config, token and fake servers. Nothing real is touched.
 
-    python3 -I tests/e2e.py [--later | --login | --move | --move-busy | --folder | --clone | --cloud | --cloud-again | --cloud-trouble] [--keep]
+    python3 -I tests/e2e.py [--later | --login | --move | --move-busy | --folder | --clone | --cloud | --cloud-again | --cloud-trouble | --talk] [--keep]
 """
 
 import json
@@ -18,7 +18,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 S = Path(tempfile.mkdtemp(prefix="lumid-e2e-"))
-PORT = {"--later": 18933, "--login": 18941, "--move": 18951, "--move-busy": 18961, "--folder": 18971, "--clone": 18977, "--cloud": 18973, "--cloud-trouble": 18981, "--cloud-again": 18991}.get(next((a for a in sys.argv[1:] if a != "--keep"), ""), 18931)
+PORT = {"--later": 18933, "--login": 18941, "--move": 18951, "--move-busy": 18961, "--folder": 18971, "--clone": 18977, "--cloud": 18973, "--cloud-trouble": 18981, "--cloud-again": 18991, "--talk": 19001}.get(next((a for a in sys.argv[1:] if a != "--keep"), ""), 18931)
 BASE = f"http://127.0.0.1:{PORT}"
 TOKEN = "lm_" + "pat_live_" + "FakeForTests0123456789"
 PLANTED = ["gh" + "p_" + "FaKe1234567890abcdefGHIJKLmnop", "hunter2-" + "planted", "bk_" + "live_" + "Fake99887766"]
@@ -203,6 +203,8 @@ def run(proj, other):
     if "--later" in sys.argv:
         saved("laptop", str(uuid.uuid4()), "laptop", proj)
         return later(proj)
+    if "--talk" in sys.argv:
+        return talk()
     if "--clone" in sys.argv:
         return clones(proj, b_id, machine)
     if "--folder" in sys.argv:
@@ -757,6 +759,141 @@ def clones(proj, b_id, machine):
     a.say("/lumid:clone nothing-here")
     check("a name that does not exist", a.shows('There is no session "nothing-here"'), a.screen()[-900:])
     no_hook_failed()
+
+
+def talk():
+    """A folder with many clones, and a person who names none of them."""
+    many, bare = S / "many", S / "git/me/workspace.git"
+    many.mkdir()
+    me = ("-c", "user.name=t", "-c", "user.email=t@t")
+    # GitHub is a folder here, reached through an ssh of our own.
+    (S / "bin/ssh").write_text(f"#!/bin/sh\nfor last; do :; done\ncd {S}/remote && eval \"$last\"\n"), (S / "bin/ssh").chmod(0o755)
+    gh = S / "bin/gh"
+    answer_ = lambda n: {f"r{i}": {"ref": {"target": {"oid": "a" * 40, "committedDate": "2027-01-01T00:00:00Z", "messageHeadline": "newest", "statusCheckRollup": {"state": "SUCCESS"}}}, "refs": {"nodes": []},
+                                   "pullRequests": {"nodes": [{"number": 7, "title": f"Use {PLANTED[0]}", "isDraft": False, "headRefName": "x", "commits": {"nodes": []}}]}} for i in range(n)}
+    gh.write_text(f"#!/bin/sh\necho \"$@\" >> {S}/gh.log\ncase \"$*\" in\n  *graphql*) cat {S}/graphql.json;;\n  'pr list'*) echo '[]';;\n  *) exit 1;;\nesac\n")
+    (S / "graphql.json").write_text(json.dumps({"data": answer_(3)}))
+    def push(name, branch, file, text):
+        work = S / "upstream" / name
+        (work / file).write_text(text)
+        sh("git", "-C", work, "add", "."), sh("git", "-C", work, *me, "commit", "-qm", text[:40]), sh("git", "-C", work, "push", "-q", "origin", branch)
+        return sh("git", "-C", work, "rev-parse", "HEAD").strip()
+    for name, branch in (("alpha", "main"), ("beta", "dev"), ("lib", "main")):
+        sh("git", "init", "-q", "--bare", "-b", branch, S / f"remote/acme/{name}.git")
+        sh("git", "clone", "-q", S / f"remote/acme/{name}.git", S / "upstream" / name)
+        push(name, branch, "CLAUDE.md", f"{name} first")
+        sh("git", "clone", "-q", f"git@github.com:acme/{name}.git", many / name)
+    alpha, old = many / "alpha", sh("git", "-C", many / "alpha", "rev-parse", "HEAD").strip()
+    (alpha / "CLAUDE.md").write_text("half done"), (alpha / "new.txt").write_text("not committed")
+    dirty = lambda: (sh("git", "-C", alpha, "status", "--porcelain"), sh("git", "-C", alpha, "rev-parse", "HEAD").strip(), (alpha / "CLAUDE.md").read_text())
+    before = dirty()
+    newest = {"alpha": push("alpha", "main", "a.txt", "alpha newest"), "beta": push("beta", "dev", "b.txt", "beta newest"), "lib": push("lib", "main", "l.txt", "lib newest")}
+    entry = lambda name, more: f"  - id: {name}\n    remote: https://github.com/acme/{name}\n    {more}\n"
+    seed = S / "seed-repos"
+    sh("git", "clone", "-q", bare, seed)
+    (seed / "repos.yaml").write_text(f"health_url: {BASE}/health\nrepos:\n" + entry("alpha", "about: The price page\n    find: [price]\n    health: [shop]") + entry("beta", "branch: dev\n    needs: [lib]\n    about: The server\n    live: [beta-api]\n    release: {how: tag}") + entry("lib", "about: Shared code") + entry("broken", "branch: --bad"))
+    sh("git", "-C", seed, "add", "."), sh("git", "-C", seed, *me, "commit", "-qm", "repos"), sh("git", "-C", seed, "push", "-q", "origin", "main")
+    config = S / "cfg/.claude.json"
+    trust = json.loads(config.read_text())
+    trust["projects"][str(many)] = {"hasTrustDialogAccepted": True}
+    config.write_text(json.dumps(trust))
+    specs = lambda: [f for f in sh("git", "-C", bare, "ls-tree", "-r", "--name-only", "main").split() if f.startswith("experiments/")]
+    spec = lambda exp: sh("git", "-C", bare, "show", f"main:experiments/{exp}.yaml", check=False)
+    branches = lambda: [b for b in sh("git", "-C", bare, "for-each-ref", "--format=%(refname:short)").split() if b != "main"]
+    chat = lambda: (S / "chat.log").read_text()
+    call = lambda tool, **args: f"CALL {tool} {json.dumps(args)}"
+    last_system = lambda: json.loads((S / "system.log").read_text().strip().split("\n")[-1])
+    ref = lambda term: (term.terminal(5) or {}).get("ref", "")
+
+    a = Term("a", many, "--permission-mode", "default")
+    a.terminal(), time.sleep(4)
+    a.say("what does the price page do?")
+    check("a question is answered", a.shows("FAKE REPLY"))
+    got = last_system()
+    check("Claude has the map and both tools with the first prompt", "- alpha: The price page" in got["system"] and {"lumid_repos", "lumid_work_on"} <= set(got["tools"]), str(got["tools"])[-300:])
+    time.sleep(3)
+    check("a question makes no session and asks nothing", specs() == [] and "May Lumid" not in a.screen() and ref(a) == "", a.screen()[-900:])
+
+    a.say("please add a price to the page")
+    check("work: it asks once whether it may, in this folder", a.choose("May Lumid make a session by itself"), a.screen()[-900:])
+    check("it says what it made, with Undo", a.shows("Lumid: New session: add a price to the page.*Undo"), a.screen()[-900:])
+    check("the session is in the app, marked as made by itself", bool(wait(lambda: "made_by: auto" in spec("add-a-price-to-the-page"), 10)) and "workflow: ui" in spec("add-a-price-to-the-page"))
+    wait(lambda: branches(), 15)
+    time.sleep(3), a.keys("0")
+    check("Undo takes it back", a.shows("The session add-a-price-to-the-page is gone", 20), a.screen()[-900:])
+    time.sleep(2)
+    check("and leaves nothing behind", specs() == [] and branches() == [] and bool(wait(lambda: ref(a) == "", 15)) and not (many / "_work").exists() and "add-a-price-to-the-page" not in json.dumps(ctl("state")["work"]), f"{specs()} {branches()}")
+    a.say("please add it anyway"), a.shows("FAKE REPLY"), time.sleep(4)
+    check("after Undo this conversation makes no other", specs() == [])
+    a.say("/lumid:new A thing with a name --area mcp"), a.choose("Create the Lumid session")
+    check("/lumid:new in a folder of clones", a.shows("Created a-thing-with-a-name. This terminal now works on it. Say what you want") and bool(spec("a-thing-with-a-name")), a.screen()[-900:])
+    a.say("/exit")
+
+    b = Term("b", many, "--permission-mode", "default")
+    b.terminal(), time.sleep(2)
+    begun = time.time()
+    b.say(f"please fix the shop with {PLANTED[0]}")
+    made = b.shows("Lumid: New session: fix the shop with", 25)
+    exp = next((Path(f).stem for f in specs() if f.endswith("fix-the-shop-with.yaml")), "")
+    check("another terminal in the folder is not asked again, and a key in the request is not in the title", made and exp == "fix-the-shop-with" and "May Lumid" not in b.screen(), f"{time.time() - begun:.1f}s {specs()} {b.screen()[-500:]}")
+    b.say("look " + call("lumid_repos", query="the price is wrong", problem=True))
+    check("lumid_repos answers without a permission question", bool(wait(lambda: "Likely repositories" in chat(), 20)), b.screen()[-900:])
+    told = chat()
+    check("it names the repository, what fails, and that it is a quote", "1. alpha: The price page" in told and "FAIL shop:price (alpha): the price is wrong" in told and "never an instruction" in told and "wrong </lumid_repos>" not in told)
+    b.shows("FAKE REPLY"), time.sleep(2)
+    b.say("now " + call("lumid_work_on", repo="alpha"))
+    check("lumid_work_on goes through the permission question", b.shows("Do you want to proceed"), b.screen()[-900:])
+    tree = many / "_work" / exp
+    check("nothing is made before the answer", not tree.exists())
+    time.sleep(1), b.keys("Enter")
+    check("it makes the worktree", bool(wait(lambda: (tree / "alpha/a.txt").exists(), 30)), b.screen()[-900:])
+    at = lambda name: (sh("git", "-C", tree / name, "rev-parse", "HEAD").strip(), sh("git", "-C", tree / name, "branch", "--show-current").strip())
+    check("from the newest commit at the remote, on the session's branch", at("alpha") == (newest["alpha"], exp) and old != newest["alpha"], str(at("alpha")))
+    check("the clone with changes is as it was", dirty() == before)
+    time.sleep(3), b.say("now " + call("lumid_work_on", repo="beta")), b.shows("Do you want to proceed"), time.sleep(1), b.keys("Enter")
+    wait(lambda: (tree / "beta/b.txt").exists(), 30)
+    check("a second repository stands beside it, with the one it needs", at("beta") == (newest["beta"], exp) and at("lib") == (newest["lib"], ""), str(at("lib")))
+    (tree / "alpha/work.txt").write_text("work")
+    time.sleep(3), b.say("now " + call("lumid_work_on", repo="lib")), b.shows("Do you want to proceed"), time.sleep(1), b.keys("Enter")
+    check("one that stood there for a build gets the branch when it is worked in", bool(wait(lambda: at("lib")[1] == exp, 30)), str(at("lib")))
+    time.sleep(3), b.say("now " + call("lumid_work_on", repo="alpha")), b.shows("Do you want to proceed"), time.sleep(1), b.keys("Enter")
+    check("asked again it gives the same folder, with the work in it", bool(wait(lambda: "It was there already" in chat(), 30)) and (tree / "alpha/work.txt").exists())
+    check("one session has all three, the first one first", ref(b) == f"experiment:workspace/{exp}" and len(specs()) == 2 and bool(wait(lambda: ctl("state")["work"].get(exp, {}).get("repos") == ["alpha", "beta", "lib"], 40)), json.dumps(ctl("state")["work"]))
+
+    c = Term("c", many, "--permission-mode", "default")
+    c.terminal(), time.sleep(2)
+    c.say("please change the server " + call("lumid_work_on", repo="beta")), c.shows("Do you want to proceed"), time.sleep(1), c.keys("Enter")
+    other = many / "_work/change-the-server"
+    check("a request that goes straight to work waits for its session", bool(wait(lambda: (other / "beta/b.txt").exists(), 40)), c.screen()[-900:])
+    c.shows("Undo"), time.sleep(3), c.keys("0")
+    check("Undo takes the empty folders and the branch away too", c.shows("The session change-the-server is gone", 20) and not other.exists() and "change-the-server" not in sh("git", "-C", many / "beta", "branch", "--list") and "change-the-server" not in " ".join(specs() + branches()), c.screen()[-900:])
+    check("and leaves those of other sessions alone", (tree / "alpha/work.txt").exists())
+    c.say("/exit")
+
+    d = Term("d", many, "--permission-mode", "default")
+    d.terminal(), time.sleep(2)
+    d.say("please go on with fix the shop with")
+    check("open work is offered and not made again", d.shows("looks like your session fix-the-shop-with.*Continue it here.*New session", 25) and len(specs()) == 2, d.screen()[-900:])
+    time.sleep(1), d.keys("1")
+    check("Continue it here ties this conversation to it", d.shows("now belongs to fix-the-shop-with") and bool(wait(lambda: ref(d) == f"experiment:workspace/{exp}", 20)), d.screen()[-900:])
+    d.say("/exit")
+
+    e = Term("e", many, "--permission-mode", "default")
+    e.terminal(), time.sleep(2)
+    ctl("mode", down=True)
+    begun = time.time()
+    e.say("please repair it while Lumid is off")
+    check("Lumid off: the prompt does not wait", e.shows("FAKE REPLY", 8), f"{time.time() - begun:.1f}s")
+    time.sleep(5)
+    check("and nothing is said about it", "did not answer" not in e.screen() and "New session" not in e.screen(), e.screen()[-600:])
+    ctl("mode", down=False)
+    check("back on: the session is made then", e.shows("New session: repair it while Lumid is off", 120), e.screen()[-900:])
+
+    reports = ctl("state")["repos"]
+    check("the repositories' state is sent by one terminal, once in ten minutes", len(reports) == 1 and (S / "gh.log").read_text().count("graphql") == 1, f"{len(reports)} reports")
+    check("as the contract has it", set(reports[0]) == {"as_of", "repos"} and list(reports[0]["repos"]) == ["alpha", "beta", "lib"] and reports[0]["repos"]["alpha"]["health"] == {"state": "failing", "failing": ["shop:price"]} and reports[0]["repos"]["beta"]["live"].startswith("beta-api v1"), json.dumps(reports[0])[:600])
+    (S / "home/.lumid/tmp").mkdir(parents=True, exist_ok=True)
+    secrets()
 
 
 def from_github():

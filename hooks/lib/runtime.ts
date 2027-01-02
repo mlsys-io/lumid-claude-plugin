@@ -1,6 +1,10 @@
+import type { ToolInfo } from 'claude-code'
+
 import type { Binding, View } from '../../types'
 import { Api, ApiError, nextDelay, weight } from './api'
 import type { Heartbeat, Terminal, Work } from './api'
+import { Auto, decide } from './auto'
+import type { Base } from './auto'
 import type { Repo } from './git'
 import { GitError, readRepo, Workspace } from './git'
 import { GitHub, githubRepo } from './github'
@@ -22,6 +26,7 @@ import type { Outcome, Running } from './swap'
 import { Swapper } from './swap'
 import { Login } from './login'
 import { Updates } from './update'
+import { Talk, TOOLS } from './talk'
 
 const SAVE_EVERY = 10 * 60_000
 const HOUSEKEEPING = 15_000
@@ -33,6 +38,14 @@ export type Settings = { token: string; app: string; lumidUrl: string; xpUrl: st
 
 type Snapshot = { sessionId: string; binding: Binding; rows: readonly Row[]; root: string; repos: readonly Repo[]; prs: readonly PrInfo[]; at: string }
 type Pending = { sessionId: string; root: string; binding: Binding }
+
+/** A name that no session has: not in the app, and not as a branch. */
+function freeName(wanted: string, files: readonly string[], heads: ReadonlyMap<string, string>): string {
+  const isTaken = (id: string) => files.includes(`${id}.yaml`) || heads.has(`cc/${id}`)
+  let id = wanted
+  for (let i = 2; isTaken(id); i++) id = `${wanted}-${i}`
+  return id
+}
 
 /** Lumid keeps 200 characters. Half a command is worse than none, so a longer one is only shown in the terminal. */
 export function shorten(reason: string): string {
@@ -57,6 +70,9 @@ export class Runtime {
   private giver: Giver
   runs: Runs | null = null
   private cloud: Cloud | null = null
+  private auto: Auto
+  private talk: Talk
+  private naming: Promise<void> = Promise.resolve()
 
   private failures = 0
   /** Why Lumid turned the token down, in words for the person; '' while it is accepted. */
@@ -88,6 +104,23 @@ export class Runtime {
 
   constructor(readonly host: Host, readonly settings: Settings, private readonly show: (view: View) => Promise<void>) {
     this.updates = new Updates(host)
+    this.auto = new Auto({
+      host,
+      here: () => ({ sessionId: this.sessionId, folder: this.root, isBound: this.binding !== null, isReady: this.sessionId !== '' && this.talk.map !== null }),
+      base: () => this.base(),
+      create: (base, title, area) => this.publishSession(base, title, area, true),
+      take: (id, binding) => this.takeOn(id, binding),
+      undo: (id, binding) => this.undo(id, binding),
+      draw: () => this.draw(),
+    })
+    this.talk = new Talk({
+      host, app: settings.app, auto: this.auto,
+      api: () => this.need(),
+      base: () => this.base(),
+      here: () => ({ sessionId: this.sessionId, root: this.root, binding: this.binding }),
+      watch: dir => this.addFolder(dir),
+      changed: () => { this.prsDue = 0 }, // one time stands for pull requests and repositories, so both are read again
+    })
     this.login = new Login(host, settings.lumidUrl, settings.xpUrl)
     this.swapper = new Swapper({
       resolve: ref => this.need().call('GET', `/me/refs/resolve?ref=${encodeURIComponent(ref)}`, undefined, 5_000),
@@ -165,6 +198,12 @@ export class Runtime {
     if (!isSafeBase(this.settings.lumidUrl) || !isSafeBase(this.settings.xpUrl)) return 'The Lumid address in the plugin settings must start with https://.'
     if (!isSlug(this.settings.app)) return 'The Workspace app in the plugin settings is not a valid app name.'
     return null
+  }
+
+  /** What the first prompt needs, from this computer only. */
+  async prepare(): Promise<void> {
+    if (this.problem !== null) return
+    await this.talk.begin(await this.host.session.id(), await this.host.session.root())
   }
 
   async start(terminalId: string): Promise<void> {
@@ -262,6 +301,8 @@ export class Runtime {
     this.prsDue = 0
     this.isPrsTried = false
     this.binding = ((await this.host.store.get(`bind:${id}`)) as Binding | undefined) ?? null
+    await this.auto.begin(id).catch(() => {})
+    await this.talk.begin(id, this.root).catch(() => {})
     if (this.runs !== null) { this.runs.previewAt = 0; await this.runs.load().catch(() => {}) }
     await this.draw()
     if (this.binding !== null) { void this.save(false); void this.nameIt().catch(() => {}) }
@@ -325,6 +366,25 @@ export class Runtime {
   }
 
   // ---- what happens in the session. These run inside hooks, so they only remember and return.
+
+  /** A prompt went in; its text, when the person typed it and it is no command. */
+  heard(text: string): void {
+    if (this.api === null && this.problem !== null) return
+    this.talk.spoken()
+    if (text !== '' && !/^[/!]/.test(text)) this.auto.hear(text)
+  }
+
+  get section(): string { return this.talk.section }
+  get tools(): readonly ToolInfo[] { return this.talk.hasTools ? TOOLS : [] }
+  press(key: string): Promise<void> { return this.auto.press(key).catch(() => {}) }
+
+  async findRepos(input: Record<string, unknown>): Promise<string> {
+    return this.talk.repos(input).catch(error => this.explain(error))
+  }
+
+  async workOn(input: Record<string, unknown>): Promise<{ isOk: boolean; text: string }> {
+    try { return { isOk: true, text: await this.talk.workOn(input) } } catch (error) { return { isOk: false, text: this.explain(error) } }
+  }
 
   turnEnded(): void {
     if (this.api === null) return
@@ -432,11 +492,15 @@ export class Runtime {
   private work(): Work | null {
     const previewAt = this.runs?.previewAt ?? 0
     // The report replaces the one before, so it waits until the pull requests were looked for too.
-    if (this.binding === null || (this.prsAsOf === 0 && (previewAt === 0 || !this.isPrsTried))) return null
+    const { workAt } = this.talk
+    if (this.binding === null || (this.prsAsOf === 0 && ((previewAt === 0 && workAt === 0) || !this.isPrsTried))) return null
+    if (this.prs.length === 0 && this.auto.isFresh(this.binding)) return null // it may be undone yet, and then nothing of it should stay
+    const repos = this.talk.ids(this.repos)
     return {
       prs: this.prs.map(({ repo, number, state, checks, url }) => ({ repo, number, state, checks, url })),
       preview_url: this.runs?.preview?.url ?? null,
-      as_of: new Date(Math.max(this.prsAsOf, previewAt)).toISOString(),
+      as_of: new Date(Math.max(this.prsAsOf, previewAt, workAt)).toISOString(),
+      ...(repos.length > 0 ? { repos } : {}),
     }
   }
 
@@ -487,6 +551,7 @@ export class Runtime {
     try {
       const now = await this.host.clock.now()
       const id = this.sessionId
+      if (this.failures === 0) { this.talk.look(now); this.auto.again(now) }
       if (this.name === '') this.name = (await this.running().catch(() => [])).find(r => r.sessionId === id)?.name ?? ''
       if (this.binding !== null && now >= this.prsDue) {
         const found = new Map<string, Repo>()
@@ -638,7 +703,7 @@ export class Runtime {
       if (this.saveProblem !== '') parts.push(this.saveProblem)
     }
     parts.push(...(this.runs?.words ?? []))
-    const view: View = { line: parts.length > 0 ? `Lumid: ${parts.join(' · ')}` : '', needsYou: this.binding !== null && this.state === 'waiting', pending: this.pending }
+    const view: View = { line: parts.length > 0 ? `Lumid: ${parts.join(' · ')}` : '', needsYou: this.binding !== null && this.state === 'waiting', pending: this.pending, choice: this.auto.choice }
     const text = JSON.stringify(view)
     if (text === this.shown) return
     this.shown = text
@@ -693,6 +758,12 @@ export class Runtime {
   }
 
   private async sessions(pick: string): Promise<string> {
+    const auto = /^auto\s+(on|off)$/.exec(pick)
+    if (auto) {
+      const folder = await this.host.session.root()
+      await this.auto.allow(folder, auto[1] === 'on')
+      return auto[1] === 'off' ? `Lumid makes no session by itself in ${folder}.` : `Lumid now makes a session by itself when you ask for work in ${folder}.${this.talk.map === null ? ' It needs the file repos.yaml in your app for that, and there is none yet.' : ''}`
+    }
     const send = /^send(?:\s+([\s\S]+))?$/.exec(pick)
     if (this.cloud?.isSending) return 'A session is being sent to the cloud. Wait until it arrived, or press 0 to cancel.'
     if (send && this.cloud !== null) return this.cloud.send((send[1] ?? '').trim())
@@ -875,6 +946,86 @@ export class Runtime {
     }
   }
 
+  /** The app as it is now: its areas and its sessions. */
+  private async base(): Promise<Base> {
+    const app = await this.appBinding()
+    const ws = this.space(app)
+    const main = (await ws.fetch()).get('main')
+    if (main === undefined) throw new GitError(`the app "${app.app}" has no main branch yet`)
+    const [files, names, specs] = await Promise.all([ws.list(main, 'workflows'), ws.grep(main, 'workflows', ['^name:', '^description:']), ws.grep(main, 'experiments', ['^id:', '^title:', '^status:', '^workflow:'])])
+    const of = (rows: typeof names, path: string, key: string) => plain(rows.find(r => r.path === path && r.line.startsWith(`${key}:`))?.line.slice(key.length + 1).trim().replace(/^(["'])(.*)\1$/, '$2'), 200)
+    const ids = (paths: readonly string[]) => paths.filter(f => f.endsWith('.yaml')).map(f => f.slice(0, -5)).filter(isSlug)
+    return {
+      app, ws, main,
+      areas: ids(files).map(id => ({ id, name: [of(names, `workflows/${id}.yaml`, 'name'), of(names, `workflows/${id}.yaml`, 'description')].filter(Boolean).join('. ') })),
+      sessions: ids([...new Set(specs.map(r => r.path.replace(/^experiments\//, '')))]).map(id => {
+        const path = `experiments/${id}.yaml`
+        return { id, title: of(specs, path, 'title') || id, area: of(specs, path, 'workflow'), isActive: of(specs, path, 'status') === 'active' }
+      }),
+    }
+  }
+
+  /** Writes the new session to the app. Its title was checked before. */
+  private async publishSession({ app, ws, main }: Base, title: string, area: string, isAuto: boolean): Promise<Binding> {
+    let id = ''
+    await ws.publish('main', async now => {
+      const parent = now.get('main') ?? main
+      id = freeName(slugify(title), await ws.list(parent, 'experiments'), now)
+      const text = [
+        '# yaml-language-server: $schema=https://xp.io/schemas/app.v2.json',
+        `id: ${id}`, `title: ${JSON.stringify(title)}`, `workflow: ${area}`, `question: ${JSON.stringify(title)}`, 'status: active', ...(isAuto ? ['made_by: auto'] : []), 'versions: []', '',
+      ].join('\n')
+      assertClean(text, { entropy: false })
+      return ws.commit([parent], { [`experiments/${id}.yaml`]: text }, `new session: ${id}\n`)
+    })
+    return { ref: `experiment:${app.app}/${id}`, app: app.app, experiment: id, workflow: area, cloneUrl: app.cloneUrl }
+  }
+
+  /** A conversation works on this session from now on. */
+  private async takeOn(sessionId: string, binding: Binding): Promise<void> {
+    if (sessionId !== this.sessionId) { await this.bind(sessionId, binding); return }
+    if (this.binding !== null && this.isDirty) await this.saveBounded(8_000)
+    await this.bind(sessionId, binding)
+    this.binding = binding
+    this.lastSummary = 0 // a first summary at the next chance
+    this.prsDue = 0
+    void this.save(false)
+    this.naming = this.nameIt().catch(() => {})
+    await this.draw()
+  }
+
+  /** Takes a session back that made itself: its file, its branch, and the folders that hold no work. Null when Lumid did not answer. */
+  private async undo(sessionId: string, binding: Binding): Promise<string | null> {
+    const { store } = this.host
+    const { experiment } = binding
+    const isHere = () => sessionId === this.sessionId
+    if (isHere() && (this.prs.length > 0 || await this.talk.isPushed())) return `${experiment} has work at GitHub already, so it stays. /lumid:done finishes it.`
+    if (isHere()) this.binding = null // no new save begins
+    await store.delete(`bind:${sessionId}`)
+    let isGone = false
+    this.saving = this.saving.then(async () => { // after a save that is under way, which would bring the branch back
+      const ws = this.space(binding)
+      await ws.publish('main', async heads => {
+        const main = heads.get('main')
+        return main === undefined || await ws.read(main, `experiments/${experiment}.yaml`) === null ? null : ws.commit([main], { [`experiments/${experiment}.yaml`]: null }, `undo: ${experiment}\n`)
+      })
+      if ((await ws.fetch()).has(`cc/${experiment}`)) await ws.drop(`cc/${experiment}`)
+      isGone = true
+    }).catch(() => {})
+    await this.saving
+    if (!isGone) {
+      await this.bind(sessionId, binding)
+      if (isHere()) this.binding = binding
+      return null
+    }
+    await store.delete(`pending:${sessionId}`)
+    const kept = isHere() ? await this.talk.clear(sessionId) : []
+    // The name may still wait for the turn to end.
+    void this.naming.then(() => (isHere() && this.binding === null && this.name === experiment ? this.unname() : undefined)).catch(() => {})
+    await this.draw()
+    return `The session ${experiment} is gone, and this conversation makes no new one by itself.${kept.length > 0 ? ` There is work in ${kept.join(', ')}, so that stays.` : ''}`
+  }
+
   private async create(args: string): Promise<string> {
     const { host } = this
     const m = /(?:^|\s)--area[= ]([^\s]+)/.exec(args)
@@ -885,26 +1036,23 @@ export class Runtime {
     if (!isSlug(wanted)) return 'The title needs at least one letter or digit (a-z, 0-9).'
     if ((await clean(t => host.session.redact(t), title)) !== title) return 'The title looks like it holds a password or key, so nothing was created.'
 
-    const app = await this.appBinding()
-    const ws = this.space(app)
-    const heads = await ws.fetch()
-    const main = heads.get('main')
-    if (main === undefined) return `The app "${app.app}" has no main branch yet.`
-    const areas = (await ws.list(main, 'workflows')).filter(f => f.endsWith('.yaml')).map(f => f.slice(0, -5)).filter(isSlug)
+    const base = await this.base()
+    const { app, ws, main } = base
+    const areas = base.areas.map(a => a.id)
     let area = m?.[1] ?? (areas.length === 1 ? areas[0] : undefined)
     if (area === undefined && areas.length >= 2 && areas.length <= 4) {
       area = await this.ask('Which area does this belong to?', areas)
       if (area === '') return 'Nothing was created.'
     }
+    // More than a dialog can offer: the small model picks one, and the question below names it.
+    if (area === undefined && areas.length > 4) area = (await decide(host, base, [title], true).catch(() => null))?.area
     if (area === undefined || !areas.includes(area)) {
       return areas.length === 0 ? `The app "${app.app}" has no areas yet.` : `Name an area: /lumid:new ${title} --area <${areas.join(' | ')}>`
     }
 
     const root = await host.session.root()
     const repo = await readRepo(host, root)
-    const taken = new Set((await ws.list(main, 'experiments')).map(f => f.replace(/\.yaml$/, '')))
-    const free = (used: Set<string>) => { let id = wanted; for (let i = 2; used.has(id) || heads.has(`cc/${id}`); i++) id = `${wanted}-${i}`; return id }
-    let id = free(taken)
+    const id = freeName(wanted, await ws.list(main, 'experiments'), await ws.heads())
     const folder = repo === null ? '' : `${repo.dir}-wt-${id}`
     const WITH = 'Create, with a worktree'
     const HERE = 'Create, for this terminal'
@@ -915,31 +1063,20 @@ export class Runtime {
     if (choice !== WITH && choice !== HERE) return 'Nothing was created.'
     if (choice === WITH && (await host.fs.exists(folder))) return `The folder ${folder} already exists, so nothing was created.`
 
-    await ws.publish('main', async now => {
-      const parent = now.get('main') ?? main
-      id = free(new Set((await ws.list(parent, 'experiments')).map(f => f.replace(/\.yaml$/, ''))))
-      const text = [
-        '# yaml-language-server: $schema=https://xp.io/schemas/app.v2.json',
-        `id: ${id}`, `title: ${JSON.stringify(title)}`, `workflow: ${area}`, `question: ${JSON.stringify(title)}`, 'status: active', 'versions: []', '',
-      ].join('\n')
-      assertClean(text, { entropy: false })
-      return ws.commit([parent], { [`experiments/${id}.yaml`]: text }, `new session: ${id}\n`)
-    })
-    const binding: Binding = { ref: `experiment:${app.app}/${id}`, app: app.app, experiment: id, workflow: area, cloneUrl: app.cloneUrl }
+    const binding = await this.publishSession(base, title, area, false)
+    return choice === HERE ? this.createdHere(binding, repo === null) : this.createdApart(binding, repo?.dir ?? '')
+  }
 
-    if (choice === HERE) {
-      if (this.binding !== null && this.isDirty) await this.saveBounded(8_000)
-      await this.bind(this.sessionId, binding)
-      this.binding = binding
-      this.lastSummary = 0 // a first summary at the next chance
-      this.prsDue = 0
-      void this.save(false)
-      void this.nameIt().catch(() => {})
-      await this.draw()
-      return `Created ${id}. This terminal now works on it.`
-    }
-    const dir = `${repo?.dir}-wt-${id}`
-    const made = await host.process.run(['git', '-C', repo?.dir ?? '', 'worktree', 'add', '-b', id, dir], { cwd: '/', timeoutMs: 120_000 }).catch(() => null)
+  private async createdHere(binding: Binding, isLoose: boolean): Promise<string> {
+    await this.takeOn(this.sessionId, binding)
+    return `Created ${binding.experiment}. This terminal now works on it.${isLoose && this.section !== '' ? ' Say what you want: Claude finds the repositories and makes a folder for each.' : ''}`
+  }
+
+  private async createdApart(binding: Binding, repoDir: string): Promise<string> {
+    const { host } = this
+    const id = binding.experiment
+    const dir = `${repoDir}-wt-${id}`
+    const made = await host.process.run(['git', '-C', repoDir, 'worktree', 'add', '-b', id, dir], { cwd: '/', timeoutMs: 120_000 }).catch(() => null)
     if (made === null || made.exitCode !== 0) return `Created ${id}, but git could not make the worktree. ${plain(made?.stderr, 300)}`
     if (this.binding === null) {
       // Nothing to paste: this conversation takes the session on and moves into its folder.
