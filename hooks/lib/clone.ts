@@ -20,10 +20,10 @@ export type Code = { row: RepoRow; url: string
 }
 
 /** No question may land in the terminal, not even one of ssh: whoever is not signed in is told so instead. */
-const QUIET = { GIT_TERMINAL_PROMPT: '0', SSH_ASKPASS_REQUIRE: 'force', SSH_ASKPASS: 'false', LC_ALL: 'C' }
+export const QUIET = { GIT_TERMINAL_PROMPT: '0', SSH_ASKPASS_REQUIRE: 'force', SSH_ASKPASS: 'false', LC_ALL: 'C' }
 
-const isRemote = (r: string) => /^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9][A-Za-z0-9._/-]{0,200}\.git$/.test(r) && !r.includes('..')
-const isBranch = (b: string) => /^[A-Za-z0-9_][A-Za-z0-9._/@#+-]{0,199}$/.test(b) && !b.includes('..') && !b.endsWith('.lock') && !b.endsWith('/')
+export const isRemote = (r: string) => /^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9][A-Za-z0-9._/-]{0,200}\.git$/.test(r) && !r.includes('..')
+export const isBranch = (b: string) => /^[A-Za-z0-9_][A-Za-z0-9._/@#+-]{0,199}$/.test(b) && !b.includes('..') && !b.endsWith('.lock') && !b.endsWith('/')
 
 /** The repositories of a session, the likeliest first: the branch that carries its name, then the latest. */
 export function repositories(n: Notes): RepoRow[] {
@@ -33,7 +33,7 @@ export function repositories(n: Notes): RepoRow[] {
 
 export const repoName = (remote: string) => remote.split('/').at(-1)?.replace(/\.git$/, '') ?? ''
 const parent = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/'
-const join = (dir: string, name: string) => `${dir === '/' ? '' : dir}/${name}`
+export const join = (dir: string, name: string) => `${dir === '/' ? '' : dir}/${name}`
 
 export class Cloner {
   constructor(private readonly host: Host) {}

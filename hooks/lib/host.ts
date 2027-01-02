@@ -23,6 +23,8 @@ export type Host = {
     held(key: string): Promise<{ value: unknown; version: number }>
     set(key: string, value: unknown): Promise<void>
     delete(key: string): Promise<void>
+    /** Writes only while the key stands at that version (0: while it is not there). Answers whether it did. */
+    claim(key: string, value: unknown, version: number): Promise<boolean>
     take(key: string, version: number): Promise<boolean>
     /** Writes it, unless somebody else wrote since. */
     claim(key: string, value: unknown, version: number): Promise<boolean>
@@ -61,6 +63,8 @@ export type Host = {
     isAllowed(): Promise<boolean>
   }
   complete: $['model']['complete']
+  /** Has Claude Code ask again which tools there are. */
+  relist(): Promise<void>
   /** Runs a slash command once the session is idle, as if the person had typed it. */
   slash(command: string, args: string): Promise<void>
   ask(question: string, options: readonly string[]): Promise<string>

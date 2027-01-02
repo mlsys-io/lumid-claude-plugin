@@ -36,9 +36,9 @@ const scalar = (v: string | number | null): string => {
   return isPlain ? v : JSON.stringify(v)
 }
 
-type Value = string | number | null | Value[] | { [key: string]: Value }
+export type Value = string | number | null | Value[] | { [key: string]: Value }
 
-class Flow {
+export class Flow {
   at = 0
   constructor(readonly s: string) {}
   skip() { while (/\s/.test(this.s[this.at] ?? '')) this.at++ }

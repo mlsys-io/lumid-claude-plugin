@@ -45,16 +45,47 @@ background, and they work from its next start, or after `/reload-plugins`. It do
 
 To update by hand: `/plugin`, **Marketplaces**, **lumid**, **Update marketplace**, then `/reload-plugins`.
 
+## Just talk
+
+Start `claude` in the folder that holds your clones and say what you want: a feature, or what is broken. You need not name a repository or type a command. For this your app needs the
+file `repos.yaml`, which lists its repositories; without it, nothing in this section happens.
+
+```yaml
+health_url: https://example.com/health     # optional: a public JSON list of {ts, dimension, check_name, status, detail}
+repos:
+  - id: shop-server                        # also the name of its folder in a session
+    remote: https://github.com/acme/shop-server
+    branch: main                           # where work starts
+    about: Prices, orders and payment      # one line
+    find: [price, order, checkout]         # words people use for it
+    needs: [shop-lib]                      # must stand beside it to build
+    health: [orders, "infra:database"]     # its checks on the health page
+    release: {how: tag, note: "Tags v1.x"} # auto, button, tag, own or none
+```
+
+- **Claude knows the repositories.** In a folder that holds at least one of these clones and is not itself inside a repository, Claude gets the list at the start of a conversation, and two tools.
+  `lumid_repos` finds the likely repositories for your words, by plain word matching. For a problem it also shows which health checks fail, what was released in the last 48 hours, and similar
+  earlier sessions. It only reads, so it does not ask for permission. `lumid_work_on` makes the place to work, and follows your usual permission settings.
+- **Your clones stay as they are.** `lumid_work_on` fetches, and then makes a git worktree from the newest commit of the remote in `_work/<session>/<repository>` inside the folder you started in, on a
+  branch with the session's name. Several repositories of one session stand side by side, and those one needs for a build are put there too, as worktrees without a branch. They are not links to
+  your clones, which may be old or half changed.
+- **The session makes itself.** On your first request for work, one call to a small Claude model decides whether it is work, and gives it a title and an area. It gets your last four messages, after the secret filter. This runs beside the turn, which never waits
+  for it. Questions and greetings make no session. The line above the prompt shows the new session with **Undo** (`0` in an empty prompt) until your next request. Undo removes the session, its branch and its empty folders; folders with work in them stay, and a
+  session with work at GitHub stays too. When the request goes on with an open session, it offers that instead.
+- It asks once for each folder whether it may do this; the answer also holds for the folders below. Change it with `/lumid:sessions auto on` or `auto off`. If Lumid is down, the session is made later.
+
+One terminal at a time reads how these repositories stand, at most every ten minutes, with your own `gh`, and sends a short summary for Studio.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `/lumid:login` | Signs this computer in, by approving it on lum.id |
-| `/lumid:sessions` | Lists your sessions. Add a number or name to switch to one. If it is open in another terminal, it can be moved here. `asleep` lists those that sleep |
+| `/lumid:sessions` | Lists your sessions. Add a number or name to switch to one. If it is open in another terminal, it can be moved here. `asleep` lists those that sleep. `auto on` or `auto off`: whether sessions make themselves in this folder |
 | `/lumid:results [number or name]` | Shows what a session has achieved: its notes, pull requests and results. Without a name, the session of this terminal. `/lumid:results <app>/<experiment>` shows the numbers of an experiment in any of your apps |
 | `/lumid:sessions send [what to do]` | Lets this session go on in a Lumid sandbox, after asking, so that you can turn your computer off. `/lumid:sessions <name>` brings it back |
 | `/lumid:clone <number or name> [folder]` | Goes on here with a session of another computer, after asking: gets its branch and its notes, in a new conversation |
-| `/lumid:new <title> [--area <area>]` | Creates a session, after asking. With its own git worktree, which this terminal then moves to, or for this terminal as it is |
+| `/lumid:new <title> [--area <area>]` | Creates a session, after asking. With its own git worktree, which this terminal then moves to, or for this terminal as it is. Without an area, a small model picks one and you see it in the question |
 | `/lumid:done` | Merges the notes to `main` and marks the session as concluded, after asking. Your code stays as it is |
 | `/lumid:report <text>` | Shows you exactly what will be sent, then sends it to Lumid as a problem report |
 | `/lumid:check` | Sends the files of your last commit to Lumid sandboxes, runs your checks there side by side, and shows which passed. `result` shows the last result to Claude too, `stop` ends it |
@@ -168,7 +199,7 @@ words it is told to continue with the next steps. Leave the computer on until th
 - Claude's memory of the project. Notes that look like holding a key stay here.
 
 Your logins, settings, MCP servers, background commands and the output files of earlier subagents stay here. The only login in the sandbox is made for that one
-session: it can use the model through Lumid and nothing else, and ends with the session. Claude there cannot push. Submodules and Git LFS files are not sent, only their references.
+session: it is for the model. Until Lumid's next release it also opens your own apps, data and jobs at Lumid, never anybody else's. It ends with the session. Claude there cannot push. Submodules and Git LFS files are not sent, only their references.
 Lumid keeps a record of what runs in the sandbox and of what Claude is asked and answers there, for 30 days unless you changed that. You and Lumid's admins can read it.
 
 - **Who answers there:** for Lumid admins, the Claude model you use here. For everybody else it is DeepSeek, an open model that Lumid runs, and not Claude: Lumid gives real Claude models to its admins only. It is slower, and weaker at hard work. The question says which one it will be.
@@ -206,10 +237,12 @@ for that repository, **and by `/lumid:sessions send`**, which asks every time an
 | A random id for this terminal, its name, the machine's name, the Claude Code session id, the session's reference, idle/busy/waiting, the plugin's version. An unnamed terminal goes by its folder's last part, such as `my-app` | Every 3 seconds while you have Studio open, else every 20. Also for terminals not tied to a Lumid session | lum.id, kept 150 seconds |
 | The project folder's full path | With the line above, but only while the terminal is tied to a Lumid session | lum.id, kept 150 seconds |
 | Pull request numbers, addresses, state and checks | With the line above, for sessions tied to Lumid | lum.id, kept 30 days |
+| The ids of the repositories a session works in | With the pull requests, when the app has a `repos.yaml` | lum.id, kept 30 days |
+| For each repository in `repos.yaml`: newest commit id, checks, last release, and the number, title, state, checks, address and branch of its open pull requests; and its rows of the health page | At most every 10 minutes, when the app has a `repos.yaml` | lum.id, kept 30 days |
 | The notes: goal, decisions, done, next, open questions; and the session id, machine, folder, repository addresses without logins, branches and commit ids | Before a compaction, before leaving a session, and at most every 10 minutes when something changed | A branch `cc/<session>` of your own app on xp.io |
 | A summary of the conversation, made by Claude Code's `/compact` | When a session goes to sleep | The same place as the notes |
 | How the last `/lumid:check` ended: commit, branch, time, and each check's name, result and seconds | When a check ends, for sessions tied to Lumid | The same notes |
-| The title you give a new session | `/lumid:new` | Your own app on xp.io |
+| The title you give a new session, or the one the small model gave it, and its area | `/lumid:new`, or your first request for work in a folder where you said yes | Your own app on xp.io |
 | **Your code: every file of the last commit**, and the commands from `.lumid.json` | `/lumid:check` and `/lumid:preview` | Sandboxes at Lumid. The files are gone when a sandbox stops. As for every sandbox, Lumid keeps a record of what ran, with its output, for 30 days unless you changed that; you and Lumid's admins can read it |
 | The commit's first 8 characters and the names of the checks, as labels on the sandbox | With the line above | Lumid's list of your sandboxes |
 | The preview's link, with its key | While a preview runs, for sessions tied to Lumid | lum.id, shown only to you, kept 30 days or until the preview stops |
@@ -251,7 +284,7 @@ line above the prompt says so. It cannot recognise every secret, for example an 
 ```
 claude plugin validate .
 claude plugin test .
-python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --sleep, --cloud, --cloud-again, --cloud-trouble, --cloud-many, --cloud-sleep, --killed, which can run at the same time
+python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --sleep, --cloud, --cloud-again, --cloud-trouble, --cloud-many, --cloud-sleep, --killed, --talk, which can run at the same time
 ```
 
 The last one runs the real Claude Code in tmux with a throwaway home, config and token, against the small servers in `tests/fake`. It makes no real

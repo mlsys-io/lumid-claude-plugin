@@ -3,7 +3,7 @@
 import type { Host } from './host'
 
 export type Pr = { repo: string; number: number; state: string; checks: 'passing' | 'failing' | 'running' | 'none'; url: string }
-export type Work = { prs: Pr[]; preview_url: string | null; as_of: string }
+export type Work = { prs: Pr[]; preview_url: string | null; as_of: string; repos?: string[] }
 export type Heartbeat = {
   terminal_id: string; name: string; machine: string; project_dir: string; claude_session_id: string
   ref: string; state: 'idle' | 'busy' | 'waiting'; plugin_version: string; work: Work | null

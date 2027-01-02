@@ -23,7 +23,7 @@ export class Workspace {
     private readonly token: string, readonly me: string,
   ) {}
 
-  private async git(args: string[], o: { env?: Record<string, string>; stdin?: string; timeoutMs?: number; isRemote?: true } = {}): Promise<string> {
+  private async git(args: string[], o: { env?: Record<string, string>; stdin?: string; timeoutMs?: number; isRemote?: true; isNoneOk?: true } = {}): Promise<string> {
     // The token travels in this one process's environment: not in an argument, an address or a config file.
     const auth: Record<string, string> = o.isRemote
       ? {
@@ -40,7 +40,7 @@ export class Workspace {
         env: { GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', SSH_ASKPASS: '', GIT_TRACE: '0', GIT_TRACE_CURL: '0', GIT_CURL_VERBOSE: '0', LC_ALL: 'C', ...ID, ...auth, ...o.env },
       })
     } catch { throw new GitError(`git ${args[0]} did not finish`) }
-    if (r.exitCode !== 0) throw new GitError(`git ${args[0]} failed (${r.exitCode})`)
+    if (r.exitCode !== 0 && !(o.isNoneOk && r.exitCode === 1)) throw new GitError(`git ${args[0]} failed (${r.exitCode})`)
     return r.stdout
   }
 
@@ -62,8 +62,13 @@ export class Workspace {
   async fetch(timeoutMs = 10_000): Promise<Map<string, string>> {
     await this.ready()
     const ns = `refs/lumid/${this.me}`
-    await this.git(['fetch', '--quiet', '--no-tags', '--prune', '--no-write-fetch-head', '--no-auto-maintenance', this.url,
+    const get = () => this.git(['fetch', '--quiet', '--no-tags', '--prune', '--no-write-fetch-head', '--no-auto-maintenance', this.url,
       `+refs/heads/main:${ns}/main`, `+refs/heads/cc/*:${ns}/cc/*`], { isRemote: true, timeoutMs })
+    try { await get() } catch (error) {
+      if (!(error instanceof GitError) || !error.message.includes('failed')) throw error
+      await this.host.clock.sleep(100 + Math.random() * 200) // two fetches of this terminal at once are in each other's way
+      await get()
+    }
     return this.heads()
   }
 
@@ -86,19 +91,29 @@ export class Workspace {
     return out.split('\n').filter(Boolean).map(p => p.slice(folder.length + 1))
   }
 
+  /** The lines of a folder's files that match one of these patterns. One process, however many files there are. */
+  async grep(commit: string, folder: string, patterns: readonly string[]): Promise<{ path: string; line: string }[]> {
+    const out = await this.git(['grep', '-I', '--no-color', ...patterns.flatMap(p => ['-e', p]), commit, '--', folder], { isNoneOk: true })
+    return out.split('\n').flatMap(l => {
+      const m = l.startsWith(`${commit}:`) ? /^([^:]+):(.*)$/.exec(l.slice(commit.length + 1)) : null
+      return m === null ? [] : [{ path: m[1] ?? '', line: m[2] ?? '' }]
+    })
+  }
+
   /** Status and time of falling asleep of every experiment, in one call. */
   async specs(commit: string): Promise<Map<string, Spec>> {
     // It answers 1 when no file has such a line.
     return readSpecs(await this.git(['grep', '-E', '^(status|slept_at):', commit, '--', 'experiments/']).catch(() => ''))
   }
 
-  /** One commit on top of `parents[0]` with these files changed. */
-  async commit(parents: string[], files: Record<string, string>, message: string): Promise<string> {
+  /** One commit on top of `parents[0]` with these files changed; null takes a file away. */
+  async commit(parents: string[], files: Record<string, string | null>, message: string): Promise<string> {
     const index = `${this.dir}/lumid-index-${this.me}-${++this.n}`
     const env = { GIT_INDEX_FILE: index }
     try {
       await this.git(['read-tree', parents[0] ?? ''], { env })
       for (const [path, content] of Object.entries(files)) {
+        if (content === null) { await this.git(['update-index', '--index-info'], { env, stdin: `0 ${'0'.repeat(40)}\t${path}\n` }); continue } // --force-remove wants a work tree
         const blob = (await this.git(['hash-object', '-w', '--stdin'], { stdin: content })).trim()
         await this.git(['update-index', '--add', '--cacheinfo', `100644,${blob},${path}`], { env })
       }
@@ -110,6 +125,11 @@ export class Workspace {
   /** Never forced: the remote refuses it when somebody else pushed first. */
   async push(commit: string, branch: string, timeoutMs = 10_000): Promise<void> {
     await this.git(['push', '--quiet', this.url, `${commit}:refs/heads/${branch}`], { isRemote: true, timeoutMs })
+  }
+
+  /** Takes a branch away at the remote. */
+  async drop(branch: string, timeoutMs = 10_000): Promise<void> {
+    await this.git(['push', '--quiet', this.url, `:refs/heads/${branch}`], { isRemote: true, timeoutMs })
   }
 
   /**
