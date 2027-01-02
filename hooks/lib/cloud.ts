@@ -29,11 +29,11 @@ const RUNNER = `python3 -I ${FOLDER}/cloud_runner.py`
 const SEND = 'Send it'
 const SKIP = 'Send it, and run commands without asking'
 const BRING = 'Bring it back'
-const NOTE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,120}\.md$/
+export const NOTE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,120}\.md$/
 /** Folders of a machine that a repository cannot take the place of. */
 const SYSTEM = /^\/(?:$|(?:bin|boot|dev|etc|lib|lib64|proc|root|run|sbin|sys|tmp|usr)$|home$|home\/user$|(?:bin|boot|dev|etc|lib|lib64|proc|root|run|sbin|sys|usr)\/)/
 /** Files that make a program do something by itself. Changed in the cloud, they come home on a branch only. */
-const ACTS = /(?:^|\/)(?:\.claude|\.vscode|\.idea|\.husky|\.githooks|\.devcontainer)\/|(?:^|\/)(?:\.mcp\.json|\.lumid\.json|\.envrc|\.pre-commit-config\.yaml)$/
+export const ACTS = /(?:^|\/)(?:\.claude|\.vscode|\.idea|\.husky|\.githooks|\.devcontainer)\/|(?:^|\/)(?:\.mcp\.json|\.lumid\.json|\.envrc|\.pre-commit-config\.yaml)$/
 /** What Claude Code needs to go on. Other lines, such as the permission mode, are this machine's own business. */
 const ROWS = new Set(['user', 'assistant', 'attachment', 'system', 'last-prompt'])
 /** Auto mode's safety check does not run for a session that uses Claude through Lumid: Claude Code then refuses every command. The nearest that is no looser. */

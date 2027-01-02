@@ -73,7 +73,7 @@ export class Cloner {
     const { host } = this
     const same = async (dir: string) => {
       const repo = await host.fs.exists(dir) ? await readRepo(host, dir) : null
-      return repo !== null && repo.remote === row.remote ? repo.dir : ''
+      return repo !== null && repo.remote === cleanRemote(row.remote) ? repo.dir : ''
     }
     const top = (await readRepo(host, root))?.dir ?? ''
     const usual = join(top === '' ? root : parent(top), repoName(row.remote))
@@ -97,7 +97,7 @@ export class Cloner {
   private async reach(remote: string, base: string): Promise<string> {
     const own = base === '' ? '' : (await this.git(base, ['remote', 'get-url', 'origin'])).out
     const [, host = '', path = ''] = /^https:\/\/([^/]+)\/(.+)$/.exec(remote) ?? []
-    for (const url of own !== '' && cleanRemote(own) === remote ? [own] : [remote, `git@${host}:${path}`]) {
+    for (const url of own !== '' && cleanRemote(own) === cleanRemote(remote) ? [own] : [remote, `git@${host}:${path}`]) {
       if ((await this.git('', ['ls-remote', '--', url, 'HEAD'], 20_000).catch(() => null))?.isOk) return url
     }
     throw new GitError(`git on this computer cannot read ${remote}. Sign git in to ${host} first`)

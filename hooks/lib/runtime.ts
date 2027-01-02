@@ -15,6 +15,7 @@ import { parseNotes, parseReply, renderBody, SCHEMA, SECTIONS, SYSTEM, transcrip
 import { isCloneUrl, isSafeBase, isSlug, lastTitle, parseRef, plain, quote, slugify } from './refs'
 import { briefing, Cloner, repoName, repositories } from './clone'
 import type { Code } from './clone'
+import { Chats } from './chat'
 import { Cloud, projectKey, stateWords } from './cloud'
 import type { Session } from './cloud'
 import { checked, measured, noted, shipped } from './results'
@@ -75,6 +76,9 @@ export class Runtime {
   private giver: Giver
   runs: Runs | null = null
   private cloud: Cloud | null = null
+  private chats: Chats | null = null
+  /** The chat of Lumid Studio that this conversation came from; '' for any other. */
+  private chat = ''
   private auto: Auto
   private talk: Talk
   private naming: Promise<void> = Promise.resolve()
@@ -131,7 +135,11 @@ export class Runtime {
     })
     this.login = new Login(host, settings.lumidUrl, settings.xpUrl)
     this.swapper = new Swapper({
-      resolve: ref => this.need().call('GET', `/me/refs/resolve?ref=${encodeURIComponent(ref)}`, undefined, 5_000),
+      resolve: async ref => {
+        const chat = parseRef(ref)
+        if (chat?.kind === 'chat') return this.chats?.resolve(chat.id, this.machine)
+        return this.need().call('GET', `/me/refs/resolve?ref=${encodeURIComponent(ref)}`, undefined, 5_000)
+      },
       machine: '',
       xpUrl: settings.xpUrl,
       here: async () => ({ sessionId: await host.session.id(), root: await host.session.root(), state: await this.readState() }),
@@ -195,6 +203,7 @@ export class Runtime {
     this.swapper.cancel()
     this.giver.cancel()
     this.cloud?.cancel()
+    this.chats?.cancel()
     this.isCloneStopped = true
   }
 
@@ -237,6 +246,13 @@ export class Runtime {
         return isOpen
       },
       bind: (id, binding) => this.bind(id, binding),
+    })
+    this.chats = new Chats({
+      host, home: this.home, xpUrl: this.settings.xpUrl,
+      api: () => this.need(),
+      ask: (question, options) => this.ask(question, options),
+      notice: async text => { this.pending = text; await this.draw() },
+      isOpen: id => this.running().then(l => l.some(r => r.sessionId === id)),
     })
     this.runs = new Runs({
       host, home: this.home, boxes,
@@ -330,6 +346,7 @@ export class Runtime {
     this.prsDue = 0
     this.isPrsTried = false
     this.binding = ((await this.host.store.get(`bind:${id}`)) as Binding | undefined) ?? null
+    this.chat = await this.chats?.of(id).catch(() => '') ?? ''
     await this.auto.begin(id).catch(() => {})
     await this.talk.begin(id, this.root).catch(() => {})
     if (this.runs !== null) { this.runs.previewAt = 0; await this.runs.load().catch(() => {}) }
@@ -516,7 +533,7 @@ export class Runtime {
       // The folder path stays on the machine until the person ties this terminal to a Lumid session.
       project_dir: this.binding !== null && this.root.length <= 1024 ? this.root : '',
       claude_session_id: this.sessionId,
-      ref: this.binding?.ref ?? '',
+      ref: this.binding?.ref ?? (this.chat === '' ? '' : `chat:${this.chat}`),
       state: this.swapper.moving ?? this.state,
       plugin_version: this.version,
       work: this.work(),
@@ -601,6 +618,7 @@ export class Runtime {
         if (prs !== null) { this.prs = prs; this.prsAsOf = await this.host.clock.now() }
         this.prsDue = now + (prs === null ? 600_000 : prs.some(p => p.checks === 'running') ? 60_000 : 300_000)
       }
+      if (this.chat !== '' && this.failures === 0) await this.chats?.tell(this.chat, id, this.binding?.ref ?? '', this.machine).catch(() => {})
       await this.runs?.look().catch(() => {})
       await this.cloud?.look().catch(() => {})
       if (this.isWakeDue && this.failures === 0) void this.wakeUp()
@@ -637,6 +655,7 @@ export class Runtime {
   private async open(key: string, refText: unknown): Promise<Outcome> {
     const ref = parseRef(refText)
     const refused = (reason: string): Outcome => ({ status: 'refused', reason })
+    if (ref?.kind === 'chat') return this.openChat(key, ref.id)
     if (ref?.kind === 'experiment' && ref.app === this.settings.app) {
       if (await this.sleeper?.isBusy(ref.app, ref.id)) return refused('It is being put to sleep at this moment. Try again in a minute.')
       const notes = await this.sleeping(ref.id).catch(() => null)
@@ -654,6 +673,20 @@ export class Runtime {
       }
     }
     return this.swapper.open(key, refText)
+  }
+
+  /** A chat of Lumid Studio goes on here: what was said there comes to this computer first. */
+  private async openChat(key: string, id: string): Promise<Outcome> {
+    const { host } = this
+    if (this.chats === null) return { status: 'refused', reason: 'Lumid is still starting. Try again in a moment.' }
+    if (this.chat === id) return { status: 'done', reason: 'It is already open here.' }
+    const got = await this.chats.get(id).catch((error): Outcome => ({ status: 'refused', reason: this.explain(error) }))
+    if ('status' in got) return got
+    const outcome = await this.swapper.open(key, `chat:${id}`)
+    if (outcome.status !== 'done') return outcome
+    if (got.note !== '') await host.session.note(got.note).catch(() => {})
+    host.log(got.news)
+    return { ...outcome, reason: got.news, isSaid: true }
   }
 
   private async goOnFromSummary(id: string): Promise<Outcome> {
@@ -871,6 +904,11 @@ export class Runtime {
     const send = /^send(?:\s+([\s\S]+))?$/.exec(pick)
     if (this.cloud?.isSending) return 'A session is being sent to the cloud. Wait until it arrived, or press 0 to cancel.'
     if (send && this.cloud !== null) return this.cloud.send((send[1] ?? '').trim())
+    const chat = parseRef(pick)
+    if (chat?.kind === 'chat') {
+      this.host.clock.after(200, () => void this.open(`local-${chat.id}`, chat.text).then(o => { if (!o.isSaid) this.host.log(o.reason) }))
+      return 'Opening the chat.'
+    }
     const app = await this.appBinding()
     if (pick !== '' && pick !== 'asleep') {
       const id = /^\d+$/.test(pick) ? this.listed[Number(pick) - 1] : pick

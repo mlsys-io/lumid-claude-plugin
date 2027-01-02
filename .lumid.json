@@ -19,7 +19,7 @@
     },
     "e2e-trouble-folder": {
       "docker": true,
-      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && { python3 tests/e2e.py --cloud-trouble & a=$!; python3 tests/e2e.py --folder & b=$!; python3 tests/e2e.py --talk & c=$!; wait $a; r=$?; wait $b || r=1; wait $c && exit $r; }"
+      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && { python3 tests/e2e.py --cloud-trouble & a=$!; python3 tests/e2e.py --folder & b=$!; python3 tests/e2e.py --talk & c=$!; python3 tests/e2e.py --chat & d=$!; wait $a; r=$?; wait $b || r=1; wait $c || r=1; wait $d && exit $r; }"
     }
   }
 }

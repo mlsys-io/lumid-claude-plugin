@@ -84,6 +84,7 @@ One terminal at a time reads how these repositories stand, at most every ten min
 | `/lumid:sessions` | Lists your sessions. Add a number or name to switch to one. If it is open in another terminal, it can be moved here. `asleep` lists those that sleep. `auto on` or `auto off`: whether sessions make themselves in this folder |
 | `/lumid:results [number or name]` | Shows what a session has achieved: its notes, pull requests and results. Without a name, the session of this terminal. `/lumid:results <app>/<experiment>` shows the numbers of an experiment in any of your apps |
 | `/lumid:sessions send [what to do]` | Lets this session go on in a Lumid sandbox, after asking, so that you can turn your computer off. `/lumid:sessions <name>` brings it back |
+| `/lumid:sessions chat:<id>` | Goes on here with a chat of Lumid Studio, after asking. Studio shows the command with the id |
 | `/lumid:clone <number or name> [folder]` | Goes on here with a session of another computer, after asking: gets its branch and its notes, in a new conversation |
 | `/lumid:new <title> [--area <area>]` | Creates a session, after asking. With its own git worktree, which this terminal then moves to, or for this terminal as it is. Without an area, a small model picks one and you see it in the question |
 | `/lumid:done` | Merges the notes to `main` and marks the session as concluded, after asking. Your code stays as it is |
@@ -184,6 +185,18 @@ the last commit is missing, it says so. To take a whole conversation with you, u
 
 When you had the session on this computer before, `/lumid:sessions fix-login` opens that conversation, and says where the work went on after it.
 
+## A chat of Studio goes on here
+
+**Open in my terminal** in a chat of Lumid Studio opens it in a terminal where Claude Code waits. Or type `/lumid:sessions chat:<id>`. It asks first, and then the conversation opens here with everything that was said.
+
+- **The code comes too** when the chat has an app: the chat saves it on the branch `cc/<chat>` of your app, and your own git login gets it, as for `/lumid:clone`. Files that Claude made there outside an app stay there. The question names them.
+- **Nothing of the chat starts a program here unseen.** Its settings, hooks and MCP servers stay there. When its code has such files, for example `.mcp.json` or anything in `.claude`, you see them first, and the first choice leaves them out.
+- **Claude's memory** of your chats is shown, and comes only when you say so. What is here already is not overwritten.
+- **From then on there are two.** What you say here does not reach the chat, and the other way round. Open it again to get what was said there since. When both went on, the one from Studio comes as another conversation beside yours.
+- Another model may have answered there. Its thinking is left out, because Claude does not accept it, and the model of this terminal goes on.
+
+It is in no Lumid session until you make it one with `/lumid:new`. Studio then shows which one the chat is.
+
 ## Letting a session go on in the cloud
 
 `/lumid:sessions send run the tests and fix what fails` moves the session of this terminal into a sandbox at Lumid, where Claude goes on with those words. Without
@@ -235,6 +248,7 @@ for that repository, **and by `/lumid:sessions send`**, which asks every time an
 | The preview's link, with its key | While a preview runs, for sessions tied to Lumid | lum.id, shown only to you, kept 30 days or until the preview stops |
 | **The whole conversation, your code with changes that are not committed, and Claude's memory of the project** | `/lumid:sessions send`, after you agree, each time | A sandbox at Lumid, deleted when you bring the session back, and at the latest a week after its time. What runs there is recorded as described above |
 | That session's name, the machine's name, the sandbox, and whether Claude works, waits or is done | While a session is in the cloud | lum.id, kept until you bring it back, 8 days at most |
+| For a chat of Studio that you opened here: this machine's name, and the session that it became | When you open it, and when that changes | lum.id, with the chat |
 | Your report, as shown to you | `/lumid:report`, after you agree | lum.id |
 
 The five sections are written by one call to a small Claude model, through the same account as your session. It reads the most recent messages, about
@@ -271,7 +285,7 @@ line above the prompt says so. It cannot recognise every secret, for example an 
 ```
 claude plugin validate .
 claude plugin test .
-python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --sleep, --cloud, --cloud-again, --cloud-trouble, --talk, which can run at the same time
+python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --sleep, --cloud, --cloud-again, --cloud-trouble, --talk, --chat, which can run at the same time
 ```
 
 The last one runs the real Claude Code in tmux with a throwaway home, config and token, against the small servers in `tests/fake`. It makes no real
