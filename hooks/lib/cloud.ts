@@ -45,7 +45,7 @@ const SKIP = 'Send it, and run commands without asking'
 const COMPACT = 'Compact it first'
 const BRING = 'Bring it back'
 const ON = 'Go on in the cloud'
-const NOTE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,120}\.md$/
+export const NOTE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,120}\.md$/
 /** What Claude Code needs to go on. Other lines, such as the permission mode, are this machine's own business. */
 const ROWS = new Set(['user', 'assistant', 'attachment', 'system', 'last-prompt'])
 /** Auto mode's safety check does not run for a session that uses Claude through Lumid: Claude Code then refuses every command. The nearest that is no looser. */

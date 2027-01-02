@@ -6,11 +6,14 @@ model API, and the sandbox tools of /mcp/: there a "sandbox" is a folder, checks
     python3 -I server.py <port> <folder> <token>
 """
 
+import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import uuid
@@ -30,6 +33,7 @@ UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = r"[a-z0-9][a-z0-9_-]{0,62}"
 STATES = {"idle", "busy", "waiting"}
 CLOUD = {"session": None, "token": "", "states": []}  # one at a time
+CHATS = {}  # chats of Studio: id -> what /_test/chat said of it
 REPOS = []  # every report of the repositories
 LOGINS = {}  # device code -> what is asked
 HEARTBEAT = {"terminal_id", "name", "machine", "project_dir", "claude_session_id", "ref", "state", "plugin_version", "work"}
@@ -55,7 +59,21 @@ def seed():
     git("update-ref", "refs/heads/main", commit)
 
 
+def chat_pack(chat):
+    """What the script in the chat's sandbox answers: the conversation and the memory in one pack."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        for name, text in (("conversation.jsonl", chat["talk"]), ("memory.json", json.dumps(chat["memory"]))):
+            info = tarfile.TarInfo(name)
+            info.size = len(text.encode())
+            tar.addfile(info, io.BytesIO(text.encode()))
+    return out.getvalue()
+
+
 def resolve(ref):
+    if ref.startswith("chat:") and ref[5:] in CHATS:
+        chat = CHATS[ref[5:]]
+        return {"ref": ref, "app": chat["app"], "owner": "me", "is_owner": True, "clone_url": f"{BASE}/me/workspace.git" if chat["app"] else "", "checkout": {"kind": "branch", "value": f"cc/{ref[5:]}"}, "session_id": chat["session_id"]}
     m = re.fullmatch(rf"(app|experiment):({SLUG})(?:/({SLUG}))?", ref)
     if not m or m[2] != "workspace":
         return None
@@ -190,6 +208,28 @@ class Handler(BaseHTTPRequestHandler):
                                                       "state": {"baseline": "base", "higher_is_better": True, "verdict": "tuned leads", "variants": {"base": {"mean": 1.23456, "n": 8}, "tuned": {"mean": 2, "n": 1}}}}})
                 known = m[1] == "workspace" and git("show", f"main:experiments/{m[2]}.yaml").returncode == 0
                 return self.answer(200, {"data": {"id": m[2], "title": m[2], "status": "active", "state": {}, "arms": []}}) if known else self.answer(404, {})
+            if m := re.fullmatch(r"/agent/chat/(chat-[a-f0-9]{16})/continue-in-terminal", path):
+                head = git("rev-parse", "--verify", "--quiet", f"refs/heads/cc/{m[1]}").stdout.strip()
+                return self.answer(200, {"ok": True, "branch": f"cc/{m[1]}", "sha": head, "committed": False, "pushed": True}) if head else self.answer(502, {"ok": False, "error": "no working copy for this app in the sandbox"})
+            if m := re.fullmatch(r"/chats/(chat-[a-f0-9]{16})/session(/part)?", path):
+                chat = CHATS.get(m[1])
+                if chat is None:
+                    return self.answer(404, {"ret_code": 1404, "message": "no such chat"})
+                if method == "PUT":
+                    chat["told"] = [*chat.get("told", []), body]
+                    return self.answer(200, {"ok": True})
+                if chat.get("busy"):
+                    return self.answer(409, {"ret_code": 1409, "message": "Claude is working in this chat. Wait until it is done, or stop it there"})
+                if not m[2]:
+                    chat["pack"] = chat_pack(chat)
+                    return self.answer(200, {"session_id": chat["session_id"], "title": chat["title"], "app": chat["app"], "size": len(chat["talk"].encode()), "packed": len(chat["pack"]), "sha256": hashlib.sha256(chat["pack"]).hexdigest(),
+                                             "workspace": "/data/workspaces/me", "loose": chat.get("loose", []), "loose_more": 0})
+                q = parse_qs(u.query)
+                at = int(q["at"][0])
+                if q["sha256"][0] != hashlib.sha256(chat["pack"]).hexdigest():
+                    return self.answer(409, {"message": "there is a newer copy; start again"})
+                data = chat["pack"][at:at + 648_000]
+                return self.answer(200, {"data": b64encode(data).decode(), "next": at + len(data) if at + len(data) < len(chat["pack"]) else 0})
             if method == "PUT" and path == "/apps/workspace/repos" and not MODE["old"]:
                 REPOS.append(body)
                 return self.answer(200, {"ok": True})
@@ -219,7 +259,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.answer(MODE["status"], {"ret_code": 1000 + MODE["status"], "message": "no"})
                 if len(json.dumps(body)) > 8192:
                     return self.answer(413, {"error": "body is over 8 KB"})
-                if set(body) != HEARTBEAT or body["state"] not in STATES or not re.fullmatch(UUID, body["terminal_id"]) or not re.fullmatch(UUID, body["claude_session_id"]) or not re.fullmatch(r"/.{0,1023}" if body["ref"] else "", body["project_dir"]):
+                if set(body) != HEARTBEAT or body["state"] not in STATES or not re.fullmatch(UUID, body["terminal_id"]) or not re.fullmatch(UUID, body["claude_session_id"]) or not re.fullmatch(r"/.{0,1023}" if body["ref"] and not body["ref"].startswith("chat:") else "", body["project_dir"]):
                     return self.answer(400, {"error": "bad heartbeat"})
                 tid = body["terminal_id"]
                 if tid not in TERMINALS and len(TERMINALS) >= 50:
@@ -394,9 +434,11 @@ class Handler(BaseHTTPRequestHandler):
                 BOXES[q["id"]].update(q["set"])
             if what == "cloud":  # what lum.id does by itself: puts one to sleep, or forgets it
                 CLOUD["session"] = {**CLOUD["session"], **q} if q else None
+            if what == "chat":
+                CHATS.setdefault(q["id"], {"app": "", "memory": {}, "title": ""}).update(q["set"])
             if what == "mode":
                 MODE.update(q)
-            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "repos": REPOS, "refused": REFUSED, "feedback": FEEDBACK, "logins": list(LOGINS.values()), "cloud": CLOUD["session"], "cloud_token": CLOUD["token"], "cloud_states": CLOUD["states"],
+            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "repos": REPOS, "refused": REFUSED, "chats": {k: c.get("told", []) for k, c in CHATS.items()}, "feedback": FEEDBACK, "logins": list(LOGINS.values()), "cloud": CLOUD["session"], "cloud_token": CLOUD["token"], "cloud_states": CLOUD["states"],
                                      "boxes": {k: {n: v for n, v in b.items() if n != "pieces"} for k, b in BOXES.items()}})
 
     def serve_git(self, u, body):

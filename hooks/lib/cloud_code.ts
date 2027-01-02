@@ -15,7 +15,7 @@ const MOST_WORKSPACE = 2_000_000
 /** Folders of a machine that a repository cannot take the place of. */
 export const SYSTEM = /^\/(?:$|(?:bin|boot|dev|etc|lib|lib64|proc|root|run|sbin|sys|tmp|usr)$|home$|home\/user$|(?:bin|boot|dev|etc|lib|lib64|proc|root|run|sbin|sys|usr)\/)/
 /** Files that make a program do something by itself. Changed in the cloud, they come home on a branch only. */
-const ACTS = /(?:^|\/)(?:\.claude|\.vscode|\.idea|\.husky|\.githooks|\.devcontainer)\/|(?:^|\/)(?:\.mcp\.json|\.lumid\.json|\.envrc|\.pre-commit-config\.yaml)$/
+export const ACTS = /(?:^|\/)(?:\.claude|\.vscode|\.idea|\.husky|\.githooks|\.devcontainer)\/|(?:^|\/)(?:\.mcp\.json|\.lumid\.json|\.envrc|\.pre-commit-config\.yaml)$/
 
 /** One repository as it was sent. `sent` is `head` with everything on top that was not in a commit. */
 export type Repo = { top: string; branch: string; head: string; sent: string }

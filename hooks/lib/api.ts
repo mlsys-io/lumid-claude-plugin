@@ -1,6 +1,7 @@
 // Lumid's HTTP routes (contract 12.3 and section 7). Every call has a short timeout. The token goes in a header only and
 // is in no message, log line or error made here.
 import type { Host } from './host'
+import { plain } from './refs'
 
 export type Pr = { repo: string; number: number; state: string; checks: 'passing' | 'failing' | 'running' | 'none'; url: string }
 export type Work = { prs: Pr[]; preview_url: string | null; as_of: string; repos?: string[] }
@@ -11,7 +12,8 @@ export type Heartbeat = {
 export type Terminal = { terminal_id: string; name: string; machine: string; project_dir: string; claude_session_id: string; ref: string; state: string }
 
 export class ApiError extends Error {
-  constructor(readonly status: number) { super(status === 0 ? 'Lumid did not answer' : `Lumid answered ${status}`) }
+  /** `said` is Lumid's own reason, made safe to print; '' when it gave none. */
+  constructor(readonly status: number, readonly said = '') { super(status === 0 ? 'Lumid did not answer' : `Lumid answered ${status}`) }
 }
 
 export class Api {
@@ -28,10 +30,17 @@ export class Api {
         redirect: 'manual', // never carry the token to another host
       })
     } catch { throw new ApiError(0) }
-    if (!res.ok) throw new ApiError(res.status)
+    if (!res.ok) throw new ApiError(res.status, reason(res.text))
     if (res.text === '') return {}
     try { return JSON.parse(res.text) as unknown } catch { throw new ApiError(0) }
   }
+}
+
+function reason(text: string): string {
+  try {
+    const a = JSON.parse(text) as { message?: unknown; error?: unknown } | null
+    return plain(a?.message, 200) || plain(a?.error, 200)
+  } catch { return '' }
 }
 
 /** How many failures one answer counts as: some will not change in a few seconds, so they start further back. */
