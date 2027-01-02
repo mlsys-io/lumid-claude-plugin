@@ -19,6 +19,17 @@ test('under another id, when it went on here too', () => {
   expect(homeRows(line({ type: 'user', sessionId: A, session_id: A }), A, B, 'default')).toBe(line({ type: 'user', sessionId: B, session_id: B }))
 })
 
+test('answers of another model: this terminal keeps its own model, and the thread stays whole', () => {
+  const thinking = { type: 'thinking', thinking: 'hm', signature: '' }
+  const said = (uuid: string, parentUuid: string, model: string, content: object[]) => line({ type: 'assistant', sessionId: A, uuid, parentUuid, message: { model, content } })
+  const gone = new Map<string, unknown>()
+  const text = { type: 'text', text: 'hi' }
+  const out = homeRows(said('2', '1', 'claude-opus-5-6', [thinking]) + said('3', '2', 'deepseek-v4.1-flash', [thinking]) + said('4', '3', 'deepseek-v4.1-flash', [thinking, text]) + said('5', '4', 'deepseek-v4.1-flash', [thinking]), A, A, 'default', gone)
+    + homeRows(line({ type: 'user', sessionId: A, uuid: '6', parentUuid: '5' }), A, A, 'default', gone)
+  expect(out.trimEnd().split('\n').map(l => JSON.parse(l)).map(r => [r.uuid, r.parentUuid, r.message?.model, r.message?.content])).toEqual([
+    ['2', '1', 'claude-opus-5-6', [thinking]], ['4', '2', '<synthetic>', [text]], ['6', '4', undefined, undefined]])
+})
+
 test('a damaged line stops it', () => {
   expect(() => homeRows('{"type":"user"', A, A, 'default')).toThrow('damaged')
 })

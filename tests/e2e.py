@@ -529,6 +529,7 @@ def cloud(proj, b_id):
     a.say("november after it came back")
     file = S / "cfg/projects" / key / f"{b_id}.jsonl"
     check("the conversation goes on in the same file, as one thread", a.shows("FAKE REPLY", 15) and bool(wait(lambda: thread(file, "november", ("BRAVO", "kilo", "ASKME")), 10)))
+    check("Lumid's own model answered there, and that is marked", '"model":"<synthetic>"' in file.read_text())
 
     clean_after()
 
@@ -852,7 +853,7 @@ def killed(proj, other, b_id, machine):
         os.kill(pid(t), 9), wait(lambda: not t.alive(), 10)
     def whole(t, *words):
         t.say("/lumid:sessions bravo")
-        return t.shows("BRAVO answer", 60) and holding(b_id) and all(w in next((S / "cfg/projects").glob(f"*/{b_id}.jsonl")).read_text() for w in words)
+        return t.shows("BRAVO answer|Sending bravo to the cloud", 60) and holding(b_id) and all(w in next((S / "cfg/projects").glob(f"*/{b_id}.jsonl")).read_text() for w in words)
     boxes = lambda: [b["state"] for b in ctl("state")["boxes"].values() if b["state"] != "killed"]
     refs = lambda: g("for-each-ref", "refs/lumid", d=start / "tool") + g("for-each-ref", "refs/lumid", d=start / "lib")
     asked = lambda: [j for b in ctl("state")["boxes"].values() for j in b["commands"]]
@@ -1000,6 +1001,8 @@ def clean_after():
     check("no packed copy is left on this machine", not list((S / "home/.lumid/tmp").iterdir()), str(list((S / "home/.lumid/tmp").iterdir())))
     logs = "".join(p.read_text(errors="replace") for p in S.glob("debug-*.log"))
     check("no token is in a debug log", len(logs) > 1000 and TOKEN not in logs and "lm_pat_live_" not in logs.replace(TOKEN, ""))
+    # Claude Code goes on with the model of the last answer, and an Anthropic account does not have Lumid's.
+    check("the model that answered there is not taken over here", "model=deepseek" not in logs and not [p for p in (S / "cfg/projects").rglob("*.jsonl") if "deepseek" in p.read_text()])
     no_hook_failed()
 
 

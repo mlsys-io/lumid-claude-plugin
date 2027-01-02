@@ -174,8 +174,9 @@ export function lastContext(tail: string): number {
   return 0
 }
 
-/** The rows of a conversation that may come home, as they may come home. Throws on anything that is not such a file. */
-export function homeRows(text: string, from: string, to: string, mode: string): string {
+/** The rows of a conversation that may come home, as they may come home. Throws on anything that is not such a file. `gone` holds the rows that
+ *  were left out, with the row before each: a file that is taken in pieces needs it for all of them. */
+export function homeRows(text: string, from: string, to: string, mode: string, gone = new Map<string, unknown>()): string {
   let out = ''
   for (const line of text.split('\n')) {
     if (line === '') continue
@@ -183,6 +184,17 @@ export function homeRows(text: string, from: string, to: string, mode: string): 
     try { row = JSON.parse(line) as Record<string, unknown> } catch { throw new SandboxError('', 'the conversation came back damaged') }
     if (typeof row !== 'object' || row === null || !ROWS.has(String(row.type)) || row.sessionId !== from) continue
     if ('permissionMode' in row) row.permissionMode = mode
+    for (const link of ['parentUuid', 'logicalParentUuid', 'leafUuid']) while (typeof row[link] === 'string' && gone.has(row[link])) row[link] = gone.get(row[link])
+    const message = row.message as { model?: unknown; content?: unknown } | undefined
+    if (row.type === 'assistant' && typeof message?.model === 'string' && !message.model.startsWith('<') && !message.model.startsWith('claude-')) {
+      // Claude Code goes on with the model of the last answer, and the account of this terminal may not have that one.
+      message.model = '<synthetic>'
+      // Another model's thinking carries no signature that Claude accepts, and the whole conversation would be refused for it.
+      if (Array.isArray(message.content)) {
+        message.content = message.content.filter((b: { type?: unknown }) => b.type !== 'thinking' && b.type !== 'redacted_thinking')
+        if ((message.content as unknown[]).length === 0) { gone.set(String(row.uuid), row.parentUuid ?? null); continue }
+      }
+    }
     out += `${JSON.stringify({ ...row, sessionId: to, ...(row.session_id === from ? { session_id: to } : {}) })}\n`
   }
   return out
@@ -1039,6 +1051,7 @@ export class Cloud {
     const { size } = await fs.stat(rows)
     const parts: string[] = []
     let rest = new Uint8Array(0)
+    const gone = new Map<string, unknown>()
     for (let at = 0; at < size; at += 3_000_000) {
       const piece = Uint8Array.from(atob(await fs.readBytes(rows, at, 3_000_000)), c => c.charCodeAt(0))
       const all = new Uint8Array(rest.length + piece.length)
@@ -1046,7 +1059,7 @@ export class Cloud {
       const end = at + 3_000_000 >= size ? all.length : all.lastIndexOf(10) + 1
       rest = all.slice(end)
       parts.push(`${dir}/rows.${parts.length}`)
-      await fs.write(parts.at(-1) ?? '', homeRows(new TextDecoder().decode(all.slice(0, end)), s.conversation, sessionId, s.mode === 'manual' ? 'default' : s.mode))
+      await fs.write(parts.at(-1) ?? '', homeRows(new TextDecoder().decode(all.slice(0, end)), s.conversation, sessionId, s.mode === 'manual' ? 'default' : s.mode, gone))
     }
     const file = s.file.replace(/[^/]+$/, `${sessionId}.jsonl`)
     if (grown && !isOwn && !isCut) { if (parts.length > 0) await this.sh('out=$1; shift; cat "$@" >> "$out"', file, ...parts) }

@@ -506,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
             call = None
         use = use or call
         usage = {"input_tokens": 10, "output_tokens": 5}
-        message = {"id": f"msg_{uuid.uuid4().hex[:12]}", "type": "message", "role": "assistant", "model": q["model"], "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}
+        message = {"id": f"msg_{uuid.uuid4().hex[:12]}", "type": "message", "role": "assistant", "model": "deepseek-v4.1-flash" if self.path.startswith("/claude/") and MODE["role"] == "user" else q["model"], "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}
         if not q.get("stream"):
             return self.answer(200, {**message, "content": [{"type": "text", "text": text}], "stop_reason": "end_turn"})
         self.send_response(200)
