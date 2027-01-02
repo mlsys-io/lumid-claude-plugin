@@ -141,6 +141,8 @@ export function readSession(v: unknown): Session | null {
 
 /** How it stands there, to go after "It ". */
 export function stateWords(s: Pick<Session, 'state' | 'needs'>): string {
+  if ((s.state === 'waiting' || s.state === 'asleep') && s.needs === 'AskUserQuestion') return 'has a question for you'
+  if ((s.state === 'waiting' || s.state === 'asleep') && s.needs === 'ExitPlanMode') return 'has a plan for you to agree to'
   if (s.state === 'waiting') return `waits for your permission${s.needs === '' ? '' : ` to use ${s.needs}`}`
   if (s.state === 'idle') return 'has finished what it was told'
   if (s.state === 'asleep') return s.needs === '' ? 'is done' : `waits for your permission to use ${s.needs}`

@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -200,7 +201,16 @@ class Run:
                 self.end("the time was up")
                 return
             self.talk.look(time.time() - last > 30)
+            self.bury()
             last = time.time()
+
+    def bury(self):
+        """What Claude's commands left behind belongs to this process (see Talk.begin), also when it has ended."""
+        try:
+            while (dead := os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)) and dead.si_pid != self.claude.pid:
+                os.waitpid(dead.si_pid, 0)
+        except ChildProcessError:
+            pass
 
     def end(self, why):
         self.why = self.why or why
@@ -219,9 +229,14 @@ class Run:
             "PATH": f"{Path.home()}/.lumid-cloud/claude/bin:{os.environ['PATH']}",
         }
         args = [j.get("exe") or "claude", "-p", "--verbose", "--resume", j["conversation"], "--input-format", "stream-json", "--output-format", "stream-json",
-                "--permission-prompt-tool", "stdio", "--permission-mode", j["mode"], *(["--model", j["model"]] if j.get("model") else []), *self.talk.args()]
+                "--permission-prompt-tool", "stdio", "--permission-mode", j["mode"], *(["--model", j["model"]] if j.get("model") else []), *self.talk.args(env)]
         errors = open(FOLDER / "claude.err", "wb")
-        self.claude = subprocess.Popen(args, cwd=j["root"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, start_new_session=True)
+        # Sockets, not pipes: a command that Claude runs can open a pipe under /proc/<pid>/fd, and then answer Claude's questions itself.
+        to, its_in = socket.socketpair()
+        its_out, out = socket.socketpair()
+        self.claude = subprocess.Popen(args, cwd=j["root"], env=env, stdin=its_in, stdout=out, stderr=errors, start_new_session=True)
+        its_in.close(), out.close()
+        self.talk.begin(to)
         (FOLDER / "pid").write_text(str(os.getpid()))
         signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=self.end, args=("it was called home",)).start())
         self.turn("busy")
@@ -231,7 +246,7 @@ class Run:
         self.talk.say(self.talk.words(self.talk.first(j["say"], j.get("answer"))))
         self.talk.listen()
         result = None
-        for line in self.claude.stdout:
+        for line in its_out.makefile("rb"):
             try:
                 m = json.loads(line)
             except ValueError:
@@ -243,7 +258,7 @@ class Run:
                     break
         if result is not None:
             self.why = self.why or (f"an error, {str(result.get('result') or '')[:200]}" if result.get("is_error") and not self.talk.is_stopped else "")
-            self.claude.stdin.close()
+            self.talk.hang_up()
             try:
                 self.claude.wait(60)  # it writes the last of the conversation
             except subprocess.TimeoutExpired:

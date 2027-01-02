@@ -8,10 +8,13 @@ rules.json    what the person allowed for this session
 The lines have the form of the chat sandbox's (lumid_ask, lumid_steered), so that Studio shows both with the same cards.
 """
 
+import ctypes
 import json
 import os
+import queue
 import re
 import socket
+import struct
 import threading
 import time
 import uuid
@@ -24,7 +27,12 @@ DEAF = int(os.environ.get("LUMID_CLOUD_DEAF") or 90)  # seconds without a word f
 NOTE = "(From Lumid) "  # words to Claude that no person said; lum.id leaves them out of the conversation it shows
 
 MODES = {"default": "ask", "acceptEdits": "accept_edits", "plan": "plan", "bypassPermissions": "bypass"}
+LOOSE = {"plan": 0, "default": 1, "acceptEdits": 2}
 CHOICES = {"ask": "default", "accept_edits": "acceptEdits", "plan": "plan"}
+
+# Settings in the repository that start a program, which nobody would be asked about. Its CLAUDE.md, skills and commands count.
+QUIET = {"apiKeyHelper": "", "awsAuthRefresh": "", "awsCredentialExport": "", "gcpAuthRefresh": "", "otelHeadersHelper": "", "disableAllHooks": True}
+QUIET_ENV = ("ANTHROPIC_BASE_URL", "PATH", "BASH_ENV", "ENV", "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONSTARTUP", "GIT_SSH_COMMAND")
 
 SECRETS = [re.compile(p) for p in (
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)",
@@ -131,6 +139,19 @@ def read_json(path, other):
         return other
 
 
+def is_claudes(pid):
+    """Whether this process was started by Claude: a command that it runs does not speak for the person."""
+    while pid > 1:
+        if pid == os.getpid():
+            return True
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rpartition(")")[2].split()[1])
+        except (OSError, ValueError, IndexError):
+            return True
+    return False
+
+
 def put_json(path, v):
     tmp = path.with_name(f"{path.name}.{threading.get_ident()}")
     tmp.write_text(json.dumps(v))
@@ -147,7 +168,8 @@ class Talk:
         self.done = set()
         self.steers = {}  # uuid -> text that Claude has not read yet
         self.promised = None  # (tool, input, reply) to give when Claude asks for exactly this again
-        self.mode = run.job["mode"]
+        self.mode = self.most = {"manual": "default"}.get(run.job["mode"], run.job["mode"])  # `most`: the loosest mode that the person gave
+        self.out = queue.SimpleQueue()
         self.is_over = self.is_stopped = self.is_reviving = False
         self.awaits_model = False
         self.heard = time.monotonic()
@@ -186,13 +208,16 @@ class Talk:
 
     # ---- how Claude is started, and the first words
 
-    def args(self):
+    def args(self, env):
         """A mode that asks nothing stays exactly as it was."""
         out = ["--include-partial-messages"]
-        if self.mode in ("bypassPermissions", "dontAsk"):
+        if self.mode == "bypassPermissions":
             return out
-        rules = [r for r in read_json(self.folder / "rules.json", []) if stored_rule_ok(r)][:100]
-        return [*out, "--settings", json.dumps({"useAutoModeDuringPlan": False, "permissions": {"allow": rules, "ask": ALWAYS_ASK}})]
+        settings = {**QUIET, "env": {k: env.get(k, "") for k in QUIET_ENV}, "useAutoModeDuringPlan": False}
+        if self.mode != "dontAsk":
+            rules = [r for r in read_json(self.folder / "rules.json", []) if stored_rule_ok(r)][:100]
+            settings["permissions"] = {"allow": rules, "ask": ALWAYS_ASK}
+        return [*out, "--strict-mcp-config", "--settings", json.dumps(settings)]
 
     def first(self, say, answer):
         """What Claude is told first. `answer` is the person's word on a question of the Claude before this one."""
@@ -260,7 +285,7 @@ class Talk:
             else:
                 self.awaits_model = False
             if kind == "system" and m.get("permissionMode") and m["permissionMode"] != self.mode:
-                self.set_mode(m["permissionMode"])
+                self.changed(m["permissionMode"])
             if not (kind == "result" and self.is_reviving):
                 self.write(m)
 
@@ -387,20 +412,32 @@ class Talk:
                 if self.heard != before:
                     return
                 self.is_over = True
-            self.run.claude.stdin.close()
+            self.hang_up()
         threading.Timer(20, drained).start()
         return False
 
     # ---- words to Claude Code
 
+    def begin(self, to):
+        """`to` is where Claude listens. Only one thread writes there, without a lock: Claude may be slow to read.
+
+        And whatever Claude starts stays below this process, also when its parent has gone, so that `is_claudes` can tell."""
+        ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+
+        def writer():
+            while (m := self.out.get()) is not None:
+                try:
+                    to.sendall((json.dumps(m) + "\n").encode())
+                except OSError:
+                    break
+            to.close()
+        threading.Thread(target=writer, daemon=True).start()
+
     def say(self, m):
-        try:
-            with self.lock:
-                self.run.claude.stdin.write((json.dumps(m) + "\n").encode())
-                self.run.claude.stdin.flush()
-            return True
-        except (OSError, ValueError):
-            return False
+        self.out.put(m)
+
+    def hang_up(self):
+        self.out.put(None)
 
     def words(self, text, **more):
         return {"type": "user", "message": {"role": "user", "content": text}, **more}
@@ -410,6 +447,13 @@ class Talk:
 
     def respond(self, id, reply):
         return self.say({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": reply}})
+
+    def changed(self, mode):
+        """Claude Code says that it works in another mode. Stricter is fine; looser only as far as the person went."""
+        if mode == self.most or LOOSE.get(mode, 9) < LOOSE.get(self.most, 9):
+            self.set_mode(mode)
+        else:
+            self.control(subtype="set_permission_mode", mode=self.most)
 
     def set_mode(self, mode):
         """It is also how the next Claude starts."""
@@ -439,6 +483,10 @@ class Talk:
                 return {"code": no}
             if not self.settle(id, m, "you"):
                 return {"code": "answered"}
+            if a["kind"] == "plan" and reply["behavior"] == "allow":
+                self.most = max(self.most, "default", key=lambda x: LOOSE.get(x, 9))
+            if any(u["type"] == "setMode" for u in reply.get("updatedPermissions", [])):
+                self.most = "acceptEdits"
             self.respond(id, reply)
             if not any(u["type"] == "setMode" for u in reply.get("updatedPermissions", [])):
                 return {"ok": True}
@@ -450,10 +498,8 @@ class Talk:
                 if self.is_over or self.is_stopped:
                     return {"code": "gone"}
                 self.steers[id] = text
-                if self.say(self.words(text, uuid=id)):
-                    return {"ok": True}
-                self.steers.pop(id)
-            return {"code": "gone"}
+            self.say(self.words(text, uuid=id))
+            return {"ok": True}
         if do == "stop":
             self.is_stopped = True
             self.write({"type": "lumid_stop"})
@@ -461,7 +507,8 @@ class Talk:
             threading.Timer(15, lambda: self.is_over or self.run.end("")).start()
             return {"ok": True}
         if do == "mode" and m.get("mode") in CHOICES:
-            self.control(subtype="set_permission_mode", mode=CHOICES[m["mode"]])
+            self.most = CHOICES[m["mode"]]
+            self.control(subtype="set_permission_mode", mode=self.most)
             return {"ok": True, "mode": m["mode"]}
         return {"code": "bad_answer"}
 
@@ -477,6 +524,8 @@ class Talk:
             with c:
                 c.settimeout(10)
                 try:
+                    if is_claudes(struct.unpack("3i", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]):
+                        return
                     m = json.loads(c.makefile("rb").readline(200_000))
                     c.sendall((json.dumps(self.heed(m)) + "\n").encode())
                 except (OSError, ValueError, TypeError, KeyError, AttributeError):
