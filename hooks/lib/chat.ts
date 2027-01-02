@@ -91,10 +91,14 @@ export class Rows {
       const message = row.message as { model?: unknown; content?: unknown } | undefined
       if (row.type === 'assistant' && typeof message?.model === 'string' && !message.model.startsWith('<')) {
         this.model = message.model
-        // Another model's thinking carries no signature that Claude accepts, and the whole conversation would be refused for it.
-        if (!message.model.startsWith('claude-') && Array.isArray(message.content)) {
-          message.content = message.content.filter((b: { type?: unknown }) => b.type !== 'thinking' && b.type !== 'redacted_thinking')
-          if ((message.content as unknown[]).length === 0) { this.gone.set(String(row.uuid), row.parentUuid ?? null); continue }
+        if (!message.model.startsWith('claude-')) {
+          // Claude Code goes on with the model of the last answer, and the account of this terminal may not have that one.
+          message.model = '<synthetic>'
+          // Another model's thinking carries no signature that Claude accepts, and the whole conversation would be refused for it.
+          if (Array.isArray(message.content)) {
+            message.content = message.content.filter((b: { type?: unknown }) => b.type !== 'thinking' && b.type !== 'redacted_thinking')
+            if ((message.content as unknown[]).length === 0) { this.gone.set(String(row.uuid), row.parentUuid ?? null); continue }
+          }
         }
       }
       out += `${JSON.stringify(row)}\n`

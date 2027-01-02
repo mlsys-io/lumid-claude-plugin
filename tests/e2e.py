@@ -905,7 +905,7 @@ def chats(proj):
         for i, text in enumerate(said):
             for j, (role, content) in enumerate((("user", text + " question"), ("assistant", [{"type": "thinking", "thinking": f"SECRETLY {text}", "signature": ""}]), ("assistant", [{"type": "text", "text": text + " answer"}]))):
                 u = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{name}-{i}-{j}"))
-                msg = {"role": role, "content": content} if role == "user" else {"id": f"msg_{i}", "type": "message", "role": role, "model": "lumid-llm/deepseek-v4.1-flash", "content": content, "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+                msg = {"role": role, "content": content} if role == "user" else {"id": f"msg_{i}", "type": "message", "role": role, "model": "deepseek-v4.1-flash", "content": content, "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
                 out.append({"parentUuid": parent, "isSidechain": False, "userType": "external", "cwd": f"{away}/workspace/workflows" if i else away, "sessionId": sids[name], "version": "2.1.276", "gitBranch": "", "type": role, "message": msg, "uuid": u,
                             "timestamp": f"2027-01-02T01:0{i}:0{j}.000Z", **({"permissionMode": "bypassPermissions"} if role == "user" else {})})
                 parent = u
@@ -962,6 +962,7 @@ def chats(proj):
     text = talk(proj, sids["plain"]).read_text()
     check("only the conversation came, in this folder, without the other model's thinking", "SECRETLY" not in text and "file-history" not in text and "bypassPermissions" not in text and away not in text.split("CHARLIE answer")[0] and f'"cwd":"{proj}"' in text)
     a.say("what is next"), a.shows("FAKE REPLY")
+    check("the model of this terminal goes on", "model=claude-" in (log := (S / "debug-a.log").read_text()) and "model=deepseek" not in log)
     line = wait(lambda: next((l for l in (S / "chat.log").read_text().splitlines() if "what is next" in l), None), 10) or ""
     check("Claude has the whole conversation, and knows where it is now", "CHARLIE question" in line and "CHARLIE answer" in line and "on the person's own computer" in line and "SECRETLY" not in line, line[:800])
 

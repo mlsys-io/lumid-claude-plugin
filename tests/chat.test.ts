@@ -22,6 +22,7 @@ test('another model\'s thinking goes, and the thread stays whole, also from one 
   const first = read(rows.take(line({ type: 'user', uuid: '1', parentUuid: null }) + said('2', '1', 'lumid-llm/deepseek', [thinking]) + said('3', '2', 'lumid-llm/deepseek', [thinking, { type: 'text', text: 'hi' }])))
   expect(first.map(r => [r.uuid, r.parentUuid])).toEqual([['1', null], ['3', '1']])
   expect(first[1].message.content).toEqual([{ type: 'text', text: 'hi' }])
+  expect(first[1].message.model).toBe('<synthetic>') // or Claude Code would go on with a model that this account may not have
   rows.take(said('4', '3', 'lumid-llm/deepseek', [thinking]))
   expect(read(rows.take(line({ type: 'user', uuid: '5', parentUuid: '4' })))[0].parentUuid).toBe('3')
   expect(rows.model).toBe('lumid-llm/deepseek')
