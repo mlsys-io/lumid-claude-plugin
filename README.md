@@ -199,7 +199,7 @@ words it is told to continue with the next steps. Leave the computer on until th
 - Claude's memory of the project. Notes that look like holding a key stay here.
 
 Your logins, settings, MCP servers, background commands and the output files of earlier subagents stay here. The only login in the sandbox is made for that one
-session: it is for the model. Until Lumid's next release it also opens your own apps, data and jobs at Lumid, never anybody else's. It ends with the session. Claude there cannot push. Submodules and Git LFS files are not sent, only their references.
+session: it can use the model through Lumid and nothing else, and ends with the session. Claude there cannot push. Submodules and Git LFS files are not sent, only their references.
 Lumid keeps a record of what runs in the sandbox and of what Claude is asked and answers there, for 30 days unless you changed that. You and Lumid's admins can read it.
 
 - **Who answers there:** for Lumid admins, the Claude model you use here. For everybody else it is DeepSeek, an open model that Lumid runs, and not Claude: Lumid gives real Claude models to its admins only. It is slower, and weaker at hard work. The question says which one it will be.
@@ -246,7 +246,7 @@ for that repository, **and by `/lumid:sessions send`**, which asks every time an
 | **Your code: every file of the last commit**, and the commands from `.lumid.json` | `/lumid:check` and `/lumid:preview` | Sandboxes at Lumid. The files are gone when a sandbox stops. As for every sandbox, Lumid keeps a record of what ran, with its output, for 30 days unless you changed that; you and Lumid's admins can read it |
 | The commit's first 8 characters and the names of the checks, as labels on the sandbox | With the line above | Lumid's list of your sandboxes |
 | The preview's link, with its key | While a preview runs, for sessions tied to Lumid | lum.id, shown only to you, kept 30 days or until the preview stops |
-| **The whole conversation, your code with changes that are not committed, and Claude's memory of the project** | `/lumid:sessions send`, after you agree, each time | A sandbox at Lumid, deleted when you bring the session back, and at the latest a week after its time. What runs there is recorded as described above |
+| **The whole conversation, your code with changes that are not committed, and Claude's memory of the project** | `/lumid:sessions send`, after you agree, each time | A sandbox at Lumid, deleted when you bring the session back, and at the latest 30 days after its time. What runs there is recorded as described above |
 | That session's name, the machine's name, the sandbox, and whether Claude works, waits or is done | While a session is in the cloud | lum.id, kept until you bring it back, 31 days at most |
 | Your report, as shown to you | `/lumid:report`, after you agree | lum.id |
 

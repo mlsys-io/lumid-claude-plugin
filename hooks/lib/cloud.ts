@@ -31,6 +31,8 @@ const PIECE = 180_000 // one sandbox_read_file, with room to spare
 const MOST_BACK = 100_000_000
 const FOLDER = '/home/user/.lumid-cloud'
 const READY = '/opt/claude-code' // where the template has some versions of Claude Code
+/** The template was refused, not the person: it is not known, or no server has it ready yet. Only for the common one do these count. */
+const isTemplate = (error: unknown) => error instanceof SandboxError && error.code !== '' && (['no_capacity', 'burst_queue'].includes(error.code) || /template/.test(`${error.code} ${error.message}`))
 const RUNNER = `python3 -I ${FOLDER}/cloud_runner.py`
 const DAY = 24 * 3_600_000
 const MOST_THERE = 5
@@ -471,9 +473,9 @@ export class Cloud {
       template, isDocker: false, size: 'c2m4', seconds: SENDING / 1000, keep: KEPT, key: again,
       metadata: { made_by: 'lumid-plugin', cloud_session: p.binding.experiment, cloud_key: key },
     })
-    // The first has Claude Code in it. A service that does not have that template says so before it makes anything.
+    // The first has Claude Code in it. A refusal comes before anything is made.
     const box = await make('claude-code', key).catch(error => {
-      if (error instanceof SandboxError && error.code === 'unknown_template') return make('common', crypto.randomUUID())
+      if (isTemplate(error)) return make('common', crypto.randomUUID())
       throw error
     })
     await host.store.set(beatKey(box), await host.clock.now())

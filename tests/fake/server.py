@@ -24,8 +24,8 @@ BASE = f"http://127.0.0.1:{PORT}"
 BARE = ROOT / "git" / "me" / "workspace.git"
 LOCK = threading.Lock()
 TERMINALS, REQUESTS, ANSWERS, WORK, FEEDBACK = {}, {}, {}, {}, []
-BOXES, JOBS = {}, {}
-MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "refuse_start": False, "templates": ["common"], "stall": "", "life": 8 * 3600, "role": "user", "old": False}
+BOXES, JOBS, REFUSED = {}, {}, []
+MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "refuse_start": False, "templates": ["common"], "full": [], "stall": "", "life": 8 * 3600, "role": "user", "old": False}
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = r"[a-z0-9][a-z0-9_-]{0,62}"
 STATES = {"idle", "busy", "waiting"}
@@ -268,6 +268,9 @@ class Handler(BaseHTTPRequestHandler):
             if tool == "sandbox_create":
                 if a["metadata"].get("cloud_session") and a["template"] not in MODE["templates"]:
                     raise LookupError(f"unknown_template: no template \"{a['template']}\"")
+                if a["metadata"].get("cloud_session") and a["template"] in MODE["full"]:
+                    REFUSED.append(a["template"])
+                    raise LookupError("no_capacity: was not ready in time")
                 known = next((k for k, b in BOXES.items() if b["key"] == a["idempotency_key"]), None)
                 bid = known or f"box{len(BOXES):05}"
                 BOXES.setdefault(bid, {"key": a["idempotency_key"], "state": "running", "metadata": a["metadata"], "asked": a, "commands": [], "pieces": {}, "app": False})
@@ -393,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
                 CLOUD["session"] = {**CLOUD["session"], **q} if q else None
             if what == "mode":
                 MODE.update(q)
-            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "repos": REPOS, "feedback": FEEDBACK, "logins": list(LOGINS.values()), "cloud": CLOUD["session"], "cloud_token": CLOUD["token"], "cloud_states": CLOUD["states"],
+            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "repos": REPOS, "refused": REFUSED, "feedback": FEEDBACK, "logins": list(LOGINS.values()), "cloud": CLOUD["session"], "cloud_token": CLOUD["token"], "cloud_states": CLOUD["states"],
                                      "boxes": {k: {n: v for n, v in b.items() if n != "pieces"} for k, b in BOXES.items()}})
 
     def serve_git(self, u, body):

@@ -577,9 +577,10 @@ def cloud_again(proj, b_id):
     check("both changed: the cloud's code is on a branch, and nothing here is touched", a.shows("on the branch cloud/bravo", 40) and "home again" in (proj / "Makefile").read_text() and g("rev-parse", "HEAD") == was and "cloud again" in g("show", "cloud/bravo:Makefile"), a.screen()[-1500:])
 
     # A file that starts programs is never put in place by itself. The version here is not in the template.
-    shutil.rmtree(S / f"opt/{version}")
+    shutil.rmtree(S / f"opt/{version}"), ctl("mode", full=["claude-code"])
     time.sleep(2), send(a, "third time"), a.shows("bravo goes on in the cloud", 60)
-    _, box = box_of()
+    k, box = box_of()
+    check("no server has the template ready: the common one is taken at once", ctl("state")["refused"] == ["claude-code"] and ctl("state")["boxes"][k]["asked"]["template"] == "common", json.dumps(ctl("state")["refused"]))
     check("a version that the template does not have is installed", (S / "npm.log").exists())
     (box / "top/.mcp.json").write_text("{}")
     a.say("/lumid:sessions bravo"), a.choose("Bring it back here")
@@ -995,11 +996,14 @@ def cloud_trouble(proj, b_id):
     a = Term("a", proj, "--permission-mode", "default")
     a.terminal(), a.say("/lumid:sessions bravo"), a.shows("BRAVO answer")
     home = lambda: "BRAVO answer" in a.screen() and holding(b_id)
-    ctl("mode", asleep_after=1)
+    ctl("mode", templates=["common", "claude-code"], full=["common", "claude-code"])
     send(a)
-    check("the computer slept while it was sent: the session is still here, whole", a.shows("bravo was not sent, and nothing here has changed", 90) and bool(wait(home, 10)) and ctl("state")["cloud"] is None, a.screen()[-1500:])
+    check("no room for the common one either: that is said, and it stays here", a.shows("no server has room for it now", 40) and bool(wait(home, 10)) and ctl("state")["refused"] == ["claude-code", "common"] and not ctl("state")["boxes"], a.screen()[-900:])
+    time.sleep(1.5), ctl("mode", templates=["common"], full=[], asleep_after=1)
+    send(a)
+    check("the computer slept while it was sent: the session is still here, whole", told(a, "That did not work: sandbox_not_running: it is paused. bravo was not sent, and nothing here has changed.") and bool(wait(home, 10)) and ctl("state")["cloud"] is None, a.screen()[-1500:])
     check("and nothing of it is left there", bool(wait(lambda: not [b for b in ctl("state")["boxes"].values() if b["state"] != "killed"], 10)))
-    send(a), a.shows("Sending bravo to the cloud.*Cancel", 10), a.keys("0")
+    send(a), wait(lambda: re.search(r"Sending bravo to the cloud.*Cancel", "\n".join(a.screen().rstrip().split("\n")[-9:])), 20), time.sleep(0.3), a.keys("0")  # not the line of the time before
     check("Cancel on the way keeps it here", a.shows("Cancelled. bravo was not sent", 40) and bool(wait(home, 10)), a.screen()[-900:])
 
     ctl("mode", lose_start=True)
