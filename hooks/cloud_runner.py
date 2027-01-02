@@ -2,12 +2,13 @@
 
     python3 -I cloud_runner.py setup     puts the code, the conversation and Claude's memory in their places
     python3 -I cloud_runner.py run       lets Claude go on until it is done, has a question, or its time is up
-    python3 -I cloud_runner.py stop      ends Claude, and waits until it has ended
+    python3 -I cloud_runner.py stop      ends Claude, and waits until it has ended; `stop home` also keeps Studio from starting it again
     python3 -I cloud_runner.py again     makes it ready for another `run`, with everything as it was left
     python3 -I cloud_runner.py collect   writes what is to come home into out/, and prints what that is
 
 Everything is in one folder, FOLDER: in/ is what came from home, job.json says what to do, token is the session's own
-lum.id token (it can use Claude and nothing else), state.json is how it stands, out/ is what goes home.
+lum.id token (it can use Claude and nothing else), state.json is how it stands, out/ is what goes home. What Studio reads and
+says while Claude works is in cloud_talk.py, which lies beside this file.
 
 The code lies at the same paths as at home, so that the paths in the conversation are right. Home writes its own version of
 this file over an older one before it uses it, so job.json can be from before sessions had more than one repository.
@@ -16,6 +17,7 @@ this file over an older one before it uses it, so job.json can be from before se
 import base64
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -137,6 +139,13 @@ def digest(path, most=None):
     return h.hexdigest()
 
 
+def talk_part():
+    spec = importlib.util.spec_from_file_location("cloud_talk", Path(__file__).with_name("cloud_talk.py"))  # -I: this folder is not on the path
+    part = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(part)
+    return part
+
+
 class Run:
     def __init__(self):
         self.job = job()
@@ -146,12 +155,14 @@ class Run:
         self.told = threading.Event()
         self.over = threading.Event()
         self.lock = threading.Lock()
+        self.talk = talk_part().Talk(FOLDER, self, conversation(self.job))
 
     def turn(self, what, needs=""):
         with self.lock:
             if self.now != (what, needs):
                 self.now = (what, needs)
                 say(state=what, needs=needs, why=self.why)
+                self.talk.state(what, needs, self.why)
                 self.told.set()
 
     def report(self):
@@ -179,11 +190,17 @@ class Run:
                 return
             time.sleep(1)
 
+    def is_time_up(self):
+        return time.time() + self.talk.late > self.job["ends"] - STOP_BEFORE
+
     def clock(self):
+        last = time.time()
         while not self.over.wait(5):
-            if time.time() > self.job["ends"] - STOP_BEFORE:
+            if self.is_time_up():
                 self.end("the time was up")
                 return
+            self.talk.look(time.time() - last > 30)
+            last = time.time()
 
     def end(self, why):
         self.why = self.why or why
@@ -202,7 +219,7 @@ class Run:
             "PATH": f"{Path.home()}/.lumid-cloud/claude/bin:{os.environ['PATH']}",
         }
         args = [j.get("exe") or "claude", "-p", "--verbose", "--resume", j["conversation"], "--input-format", "stream-json", "--output-format", "stream-json",
-                "--permission-prompt-tool", "stdio", "--permission-mode", j["mode"], *(["--model", j["model"]] if j.get("model") else [])]
+                "--permission-prompt-tool", "stdio", "--permission-mode", j["mode"], *(["--model", j["model"]] if j.get("model") else []), *self.talk.args()]
         errors = open(FOLDER / "claude.err", "wb")
         self.claude = subprocess.Popen(args, cwd=j["root"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, start_new_session=True)
         (FOLDER / "pid").write_text(str(os.getpid()))
@@ -211,29 +228,21 @@ class Run:
         reporter = threading.Thread(target=self.reporter, daemon=True)
         reporter.start()
         threading.Thread(target=self.clock, daemon=True).start()
-        self.claude.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": j["say"]}}) + "\n").encode())
-        self.claude.stdin.flush()
-        waiting = {}
+        self.talk.say(self.talk.words(self.talk.first(j["say"], j.get("answer"))))
+        self.talk.listen()
         result = None
         for line in self.claude.stdout:
             try:
                 m = json.loads(line)
             except ValueError:
                 continue
-            kind = m.get("type")
-            if kind == "control_request" and m.get("request", {}).get("subtype") == "can_use_tool":
-                # Never answered here: only the person may, at home.
-                waiting[m.get("request_id")] = str(m["request"].get("tool_name", ""))[:80]
-                self.turn("waiting", next(iter(waiting.values())))
-            elif kind == "control_cancel_request":
-                waiting.pop(m.get("request_id"), None)
-                if not waiting:
-                    self.turn("busy")
-            elif kind == "result":
+            self.talk.line(m)  # a question is never answered here: only the person may, in Studio or at home
+            if m.get("type") == "result":
                 result = m
-                break
+                if self.talk.ends_now():
+                    break
         if result is not None:
-            self.why = self.why or (f"an error, {str(result.get('result') or '')[:200]}" if result.get("is_error") else "")
+            self.why = self.why or (f"an error, {str(result.get('result') or '')[:200]}" if result.get("is_error") and not self.talk.is_stopped else "")
             self.claude.stdin.close()
             try:
                 self.claude.wait(60)  # it writes the last of the conversation
@@ -241,7 +250,8 @@ class Run:
                 self.end("")
         else:
             self.claude.wait()
-            self.why = self.why or "Claude stopped with an error"
+            self.why = self.why or ("" if self.talk.is_stopped else "Claude stopped with an error")
+        self.talk.close()
         self.turn("ended" if self.why else "idle")
         self.over.set()
         self.told.clear()
@@ -249,7 +259,9 @@ class Run:
         (FOLDER / "pid").unlink(missing_ok=True)
 
 
-def stop():
+def stop(home=False):
+    if home:
+        (FOLDER / "home").touch()
     try:
         pid = int((FOLDER / "pid").read_text())
         if b"cloud_runner" not in Path(f"/proc/{pid}/cmdline").read_bytes():
@@ -270,6 +282,7 @@ def again():
     if not conversation(job()).is_file():
         raise SystemExit("the conversation is not there any more")
     (FOLDER / "pid").unlink(missing_ok=True)
+    (FOLDER / "home").unlink(missing_ok=True)
     say(state="ready")
     print("ready")
 
@@ -400,4 +413,4 @@ if __name__ == "__main__":
     if what == "run":
         Run().go()
     else:
-        {"setup": setup, "stop": stop, "again": again, "collect": lambda: collect("whole" in sys.argv[2:])}[what]()
+        {"setup": setup, "stop": lambda: stop("home" in sys.argv[2:]), "again": again, "collect": lambda: collect("whole" in sys.argv[2:])}[what]()

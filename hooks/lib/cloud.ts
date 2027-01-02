@@ -520,7 +520,7 @@ export class Cloud {
 
   private async putRunner(box: string): Promise<void> {
     const { boxes, host } = this.d
-    await boxes.write(box, `${FOLDER}/cloud_runner.py`, await host.fs.read(`${host.pluginRoot}/hooks/cloud_runner.py`))
+    for (const name of ['cloud_talk.py', 'cloud_runner.py']) await boxes.write(box, `${FOLDER}/${name}`, await host.fs.read(`${host.pluginRoot}/hooks/${name}`))
   }
 
   private async packTalk(file: string, dir: string): Promise<{ size: number; sha: string }> {
@@ -852,7 +852,7 @@ export class Cloud {
       const { sessionId, words } = await this.beating(() => s.sandbox, async () => {
         await this.awaken(s.sandbox)
         await this.putRunner(s.sandbox) // one from an earlier version answers in an earlier form
-        await this.job(s.sandbox, `${RUNNER} stop`, 3, isStopped)
+        await this.job(s.sandbox, `${RUNNER} stop home`, 3, isStopped)
         const back = await this.inFolder(dir => this.land(s, dir, isStopped))
         if (back.rest.length > 0) await this.keepRest({ ...s, rest: back.rest })
         else {

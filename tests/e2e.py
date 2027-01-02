@@ -795,7 +795,7 @@ def cloud_sleep(proj, other, b_id, machine):
     now = wait(lambda: (c := ctl("state")["cloud"]) and c["state"] != "starting" and c, 60) or {}
     check("with a new record for the same sandbox", now.get("sandbox_id") == k and now["id"] != first["id"])
     written = ctl("state")["boxes"][k]["files"][files:]
-    check("only the words, the token and our own runner went there", {p.rsplit("/", 1)[1] for p in written} == {"cloud_runner.py", "job.json", "token"}, str(written))
+    check("only the words, the token and our own runner went there", {p.rsplit("/", 1)[1] for p in written} == {"cloud_runner.py", "cloud_talk.py", "job.json", "token"}, str(written))
     check("in the same conversation", bool(wait(lambda: "second words" in talk.read_text() and "first words" in talk.read_text(), 30)) and told(a, "bravo in the cloud has finished", 2))
 
     # Home again, long after the token ended and Lumid forgot the session.
