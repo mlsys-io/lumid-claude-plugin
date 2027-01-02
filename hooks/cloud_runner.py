@@ -5,15 +5,20 @@
     python3 -I cloud_runner.py stop      ends Claude, and waits until it has ended
     python3 -I cloud_runner.py again     makes it ready for another `run`, with everything as it was left
     python3 -I cloud_runner.py collect   writes what is to come home into out/, and prints what that is
+    python3 -I cloud_runner.py sync      brings a copy up to date with what lies in next/
+    python3 -I cloud_runner.py standby   waits in a copy until lum.id wants Claude to go on there, and then does `run`
 
 Everything is in one folder, FOLDER: in/ is what came from home, job.json says what to do, token is the session's own
 lum.id token (it can use Claude and nothing else), state.json is how it stands, out/ is what goes home.
+A copy that waits has no token, only code: good for one token, once, when lum.id decided that Claude goes on here.
 
 The code lies at the same paths as at home, so that the paths in the conversation are right. Home writes its own version of
 this file over an older one before it uses it, so job.json can be from before sessions had more than one repository.
 """
 
 import base64
+import datetime
+import fcntl
 import gzip
 import hashlib
 import json
@@ -33,6 +38,7 @@ from pathlib import Path
 FOLDER = Path(os.environ.get("LUMID_CLOUD_FOLDER") or Path.home() / ".lumid-cloud")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,120}\.md")
 SKIP = {".git", ".lumid-cloud", ".cache", ".npm", ".local", ".venv", "node_modules", "__pycache__"}
+TIME_UP = "the time was up"
 STOP_BEFORE = 120  # seconds: Claude ends before the sandbox pauses, so that it never pauses in the middle of a sentence
 
 
@@ -79,15 +85,24 @@ def memories(j):
     return Path.home() / ".claude/projects" / j["memory"] / "memory"
 
 
-def unpack(i, r):
-    top = Path(r["top"])
-    bare = FOLDER / "code.git"
+def untar(i, place):
+    bare = FOLDER / f"code-{i}.git"
     shutil.rmtree(bare, ignore_errors=True)
     bare.mkdir()
-    subprocess.run(["tar", "-xzf", FOLDER / f"in/code-{i}.tar.gz", "-C", bare], check=True)
-    shutil.rmtree(top / ".git", ignore_errors=True)
-    shutil.move(bare, top / ".git")
-    git(top, "config", "core.bare", "false")
+    subprocess.run(["tar", "-xzf", place / f"code-{i}.tar.gz", "-C", bare], check=True)
+    return bare
+
+
+def unpack(i, r):
+    bare = untar(i, FOLDER / "in")
+    shutil.rmtree(Path(r["top"]) / ".git", ignore_errors=True)
+    shutil.move(bare, Path(r["top"]) / ".git")
+    git(r["top"], "config", "core.bare", "false")
+    check_out(r)
+
+
+def check_out(r):
+    top = r["top"]
     # First everything as it was at home; then the branch goes back one step, and what was not committed there is not committed here.
     git(top, "update-ref", "--no-deref", "HEAD", r["sent"])
     git(top, "reset", "-q", "--hard", r["sent"])
@@ -105,26 +120,32 @@ def workspace():
         return {}
 
 
-def setup():
-    j = job()
-    for i, r in enumerate(repos(j)):
-        unpack(i, r)
+def put_texts(j):
+    """The start folder's files and Claude's memory, as in/ has them."""
     for name, data in workspace().items():
         path = Path(j["root"]) / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
+    memory = memories(j)
+    for name, text in json.loads((FOLDER / "in/memory.json").read_text()).items():
+        if NAME.fullmatch(name):
+            memory.mkdir(parents=True, exist_ok=True)
+            (memory / name).write_bytes(base64.b64decode(text))
+
+
+def setup():
+    j = job()
+    for i, r in enumerate(repos(j)):
+        unpack(i, r)
+    put_texts(j)
     talk = conversation(j)
     talk.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(FOLDER / "in/conversation.gz") as f, open(talk, "wb") as t:
         shutil.copyfileobj(f, t)
     if talk.stat().st_size != j["size"] or digest(talk) != j["sha256"]:
         raise SystemExit("the conversation did not arrive whole")
-    memory = memories(j)
-    for name, text in json.loads((FOLDER / "in/memory.json").read_text()).items():
-        if NAME.fullmatch(name):
-            memory.mkdir(parents=True, exist_ok=True)
-            (memory / name).write_bytes(base64.b64decode(text))
     say(state="ready")
+    (FOLDER / "whole").touch()
     print("ready")
 
 
@@ -159,7 +180,7 @@ class Run:
         what, needs = self.now
         req = urllib.request.Request(
             f"{self.job['lumid']}/api/v1/me/cloud-sessions/{self.job['id']}/state",
-            json.dumps({"state": what, "needs": needs}).encode(),
+            json.dumps({"state": what, "needs": needs, **({"time_up": True} if what == "ended" and self.why == TIME_UP else {})}).encode(),
             {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}", "User-Agent": "lumid-cloud-runner"},
         )
         try:
@@ -182,7 +203,7 @@ class Run:
     def clock(self):
         while not self.over.wait(5):
             if time.time() > self.job["ends"] - STOP_BEFORE:
-                self.end("the time was up")
+                self.end(TIME_UP)
                 return
 
     def end(self, why):
@@ -247,6 +268,126 @@ class Run:
         self.told.clear()
         self.report()
         (FOLDER / "pid").unlink(missing_ok=True)
+
+
+def lock(name, seconds):
+    """Nobody else has it until this program ends or closes it; None when somebody has."""
+    f = open(FOLDER / f"{name}.lock", "w")
+    for _ in range(seconds * 5 + 1):
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except OSError:
+            time.sleep(0.2)
+    f.close()
+    return None
+
+
+def sync():
+    """First everything is looked at in next/. Only then is the copy changed, and until that is done it is not whole, so Claude does not start in it."""
+    work = lock("claude", 30)
+    if work is None:
+        raise SystemExit("Claude works there already")
+    place, old = FOLDER / "next", job()
+    new = json.loads((place / "job.json").read_text())
+    before = {r["top"]: r for r in repos(old)}
+    talk = conversation(new)
+    with open(place / "conversation", "wb") as t:
+        if new["from"]:
+            with open(talk, "rb") as f:
+                t.write(f.read(new["from"]))
+        with gzip.open(place / "conversation.gz") as f:
+            shutil.copyfileobj(f, t)
+    if (place / "conversation").stat().st_size != new["size"] or digest(place / "conversation") != new["sha256"]:
+        raise SystemExit("the conversation did not arrive whole")
+    for i, r in enumerate(new["repos"]):
+        if (place / f"code-{i}.bundle").exists():
+            git(r["top"], "fetch", "-q", "--no-tags", "--no-write-fetch-head", str(place / f"code-{i}.bundle"), "+refs/lumid/*:refs/lumid/new/*")
+        elif (place / f"code-{i}.tar.gz").exists():
+            untar(i, place)
+        elif before.get(r["top"]) != r:
+            raise SystemExit("a repository did not arrive")
+
+    (FOLDER / "whole").unlink(missing_ok=True)
+    for i, r in enumerate(new["repos"]):
+        top, was = Path(r["top"]), before.get(r["top"])
+        if (place / f"code-{i}.bundle").exists():
+            git(top, "reset", "-q", "--mixed", was["sent"])  # git then knows every file that came, and removes those that are gone at home
+            check_out(r)
+            if was["branch"] not in ("", r["branch"]):
+                git(top, "update-ref", "-d", f"refs/heads/{was['branch']}")
+        elif (place / f"code-{i}.tar.gz").exists():
+            if was:
+                for name in git(top, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split("\0"):
+                    if name and not name.endswith("/"):
+                        (top / name).unlink(missing_ok=True)
+            shutil.rmtree(top / ".git", ignore_errors=True)
+            shutil.move(FOLDER / f"code-{i}.git", top / ".git")
+            git(top, "config", "core.bare", "false")
+            check_out(r)
+    tops = {r["top"] for r in new["repos"]}
+    for top in set(before) - tops:
+        if not any(t.startswith(f"{top}/") for t in tops):
+            shutil.rmtree(top, ignore_errors=True)
+    for name in workspace():
+        (Path(old["root"]) / name).unlink(missing_ok=True)
+    for p in memories(old).glob("*.md"):
+        p.unlink()
+    for name in ("memory.json", "workspace.json"):
+        (place / name).replace(FOLDER / "in" / name)
+    put_texts(new)
+    (place / "conversation").replace(talk)
+    (place / "home.json").replace(FOLDER / "home.json")
+    del new["from"]
+    (place / "job.json").write_text(json.dumps(new))
+    (place / "job.json").replace(FOLDER / "job.json")
+    shutil.rmtree(place)
+    say(state="ready")
+    (FOLDER / "whole").touch()
+    print("ready")
+
+
+def write(name, text):
+    (FOLDER / f"{name}.new").write_text(text)
+    (FOLDER / f"{name}.new").replace(FOLDER / name)
+
+
+def exchange(code):
+    """Asks lum.id whether Claude is to go on here. Nothing but the code goes there."""
+    req = urllib.request.Request(f"{job()['lumid']}/api/v1/me/cloud-standby/exchange", b"", {"Authorization": f"Bearer {code}", "User-Agent": "lumid-cloud-runner"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+    except (OSError, ValueError):
+        return 0, {}
+
+
+def standby():
+    me = lock("standby", 5)
+    if me is None:
+        return  # one waits already
+    while (FOLDER / "code").exists():
+        code = (FOLDER / "code").read_text().strip()
+        status, answer = 0, {}
+        work = lock("claude", 30)
+        if work is not None and (FOLDER / "whole").exists():
+            status, answer = exchange(code)
+        if status == 200:
+            write("code", answer["code"])
+            write("token", answer["token"])
+            session, j = answer["session"], job()
+            ends = datetime.datetime.fromisoformat(session["ends_at"].replace("Z", "+00:00"))
+            write("job.json", json.dumps({**j, "id": session["id"], "ends": int(ends.timestamp())}))
+            Run().go()
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        if work is not None:
+            work.close()
+        if status == 404 and (FOLDER / "code").read_text().strip() == code:
+            (FOLDER / "code").unlink()
+            return
+        time.sleep(min(60, max(1, int(answer.get("wait_sec") or 0))) if status == 202 else 1 if status == 200 else 10)
 
 
 def stop():
@@ -398,6 +539,9 @@ if __name__ == "__main__":
     os.umask(0o077)
     what = sys.argv[1] if len(sys.argv) > 1 else ""
     if what == "run":
+        mine = lock("claude", 60)
+        if mine is None:
+            raise SystemExit("Claude works there already")
         Run().go()
     else:
-        {"setup": setup, "stop": stop, "again": again, "collect": lambda: collect("whole" in sys.argv[2:])}[what]()
+        {"setup": setup, "stop": stop, "again": again, "sync": sync, "standby": standby, "collect": lambda: collect("whole" in sys.argv[2:])}[what]()

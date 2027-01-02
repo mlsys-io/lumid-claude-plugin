@@ -1,12 +1,13 @@
 """End to end: the real Claude Code in tmux, with a throwaway home, config, token and fake servers. Nothing real is touched.
 
-    python3 -I tests/e2e.py [--later | --login | --move | --move-busy | --folder | --clone | --sleep | --cloud | --cloud-again | --cloud-trouble | --cloud-many | --cloud-sleep | --killed | --talk | --chat] [--keep]
+    python3 -I tests/e2e.py [--later | --login | --move | --move-busy | --folder | --clone | --sleep | --cloud | --cloud-again | --cloud-trouble | --cloud-many | --cloud-sleep | --killed | --standby | --talk | --chat] [--keep]
 """
 
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 S = Path(tempfile.mkdtemp(prefix="lumid-e2e-"))
-PORT = {"--later": 18933, "--login": 18941, "--move": 18951, "--move-busy": 18961, "--folder": 18971, "--clone": 18977, "--sleep": 18997, "--cloud": 18973, "--cloud-trouble": 18981, "--cloud-again": 18991, "--cloud-many": 18987, "--cloud-sleep": 18993, "--killed": 18995, "--talk": 19001, "--chat": 19011}.get(next((a for a in sys.argv[1:] if a != "--keep"), ""), 18931)
+with socket.socket() as free:  # a free one, so that two people can run this at the same time
+    free.bind(("127.0.0.1", 0))
+    PORT = free.getsockname()[1]
 BASE = f"http://127.0.0.1:{PORT}"
 TOKEN = "lm_" + "pat_live_" + "FakeForTests0123456789"
 PLANTED = ["gh" + "p_" + "FaKe1234567890abcdefGHIJKLmnop", "hunter2-" + "planted", "bk_" + "live_" + "Fake99887766"]
@@ -218,9 +221,9 @@ def run(proj, other):
     if "--move" in sys.argv or "--move-busy" in sys.argv:
         saved("bravo", b_id, machine, proj)
         return move(proj, b_id) if "--move" in sys.argv else move_busy(proj, other, b_id)
-    if mode := next((a for a in ("--cloud-many", "--cloud-sleep", "--killed") if a in sys.argv), ""):
+    if mode := next((a for a in ("--cloud-many", "--cloud-sleep", "--killed", "--standby") if a in sys.argv), ""):
         npm()
-        return {"--cloud-many": cloud_many, "--cloud-sleep": cloud_sleep, "--killed": killed}[mode](proj, other, b_id, machine)
+        return {"--cloud-many": cloud_many, "--cloud-sleep": cloud_sleep, "--killed": killed, "--standby": standby}[mode](proj, other, b_id, machine)
     if "--cloud" in sys.argv or "--cloud-again" in sys.argv or "--cloud-trouble" in sys.argv:
         saved("bravo", b_id, machine, proj)
         npm()
@@ -485,7 +488,7 @@ def cloud(proj, b_id):
     flat = re.sub(r"[\s│]+", " ", a.screen())
     missing = [w for w in want if not re.search(w, flat)]
     check("it says what leaves the computer, and what looks like a key", not missing, f"{missing} {a.screen()}" if missing else "")
-    time.sleep(1), a.keys("Down"), time.sleep(0.3), a.keys("Down"), time.sleep(0.3), a.keys("Enter")
+    a.choose("Go on by itself", down=3)
     check("Cancel sends nothing", a.shows("Nothing was sent", 10) and not ctl("state")["boxes"] and "BRAVO answer" in a.screen())
 
     before = g("status", "--porcelain")
@@ -563,7 +566,7 @@ def cloud_again(proj, b_id):
     (S / "cfg/settings.json").write_text(json.dumps({**json.loads((S / "cfg/settings.json").read_text()), "permissions": {"disableBypassPermissionsMode": "disable"}})), time.sleep(3)
     a.say("/lumid:sessions send"), a.shows("Move bravo to the cloud")
     check("not offered where the settings forbid it", a.shows("Send it", 5) and "and run commands without" not in a.screen(), a.screen()[-1500:])
-    a.keys("Down"), time.sleep(1), a.keys("Enter"), a.shows("Nothing was sent", 10)
+    time.sleep(1), a.keys("Escape"), a.shows("Nothing was sent", 10)
 
     # Both sides change.
     version = re.match(r"[\d.]+", sh(CLAUDE, "--version"))[0]
@@ -995,6 +998,107 @@ def thread(file, end, words):
         text += json.dumps(at.get("message", ""))
         at = rows.get(at.get("parentUuid") or at.get("logicalParentUuid"))
     return all(w in text for w in words)
+
+
+def standby(proj, other, b_id, machine):
+    """A session that goes on in the cloud by itself when this computer is gone. Takes about 20 minutes: the quiet times are the real ones."""
+    start, work, g = workspace(b_id, machine)
+    fresh = lambda name, *args: Term(name, start, "--permission-mode", "default", *args)
+    puts = lambda: ctl("state")["puts"]
+    boxes = lambda: {k: b for k, b in ctl("state")["boxes"].items() if b["state"] != "killed"}
+    def asleep():  # as the sandbox service does it a minute later
+        for k in boxes():
+            ctl("box", id=k, set={"state": "paused"})
+    def text(f):
+        return f.read_text() if f.exists() else ""
+
+    a = fresh("a")
+    a.terminal(), a.say("/lumid:sessions bravo"), a.shows("BRAVO answer"), time.sleep(1)
+    a.say("/lumid:sessions send"), a.choose("Move bravo to the cloud", down=2)
+    check("going on by itself is a question of its own, with all that leaves", a.shows("Let bravo go on in the cloud by itself when this computer is gone", 10) and a.shows("Yes, until it is finished", 5)
+          and all(w in flat(a) for w in ("again each time something changed", "CAREFUL: 1 file looks like holding a secret", "lib, tool", "three times without you", "/lumid:done")), a.screen())
+    time.sleep(1), a.keys("Escape")
+    check("Esc: nothing of it", a.shows("Nothing was sent", 10) and not puts() and not boxes())
+    time.sleep(1), a.say("/lumid:sessions send"), a.choose("Move bravo to the cloud", down=2), a.choose("Yes, until it is finished")
+    check("yes: the first copy is made, and the session stays here", told(a, "A copy of bravo sleeps in the cloud now") and holding(b_id), a.screen()[-900:])
+    (k, _), = boxes().items()
+    box = S / "boxes" / k
+    there = box / "start/_work/bravo"
+    hidden = box / ".lumid-cloud"
+    check("everything is there as here, and nothing runs", (there / "tool/loose.txt").exists() and g("status", "--porcelain", d=there / "lib") == g("status", "--porcelain", d=work / "lib") and ctl("state")["cloud"] is None and (hidden / "whole").exists())
+    check("the copy has a code and no token", text(hidden / "code").startswith("lc1.") and not (hidden / "token").exists())
+    check("Lumid heard the yes once", [p["agreed"] for p in puts()].count(True) == 1 and puts()[-1]["synced"] and puts()[-1]["sandbox_id"] == k, json.dumps(puts()))
+    code = text(hidden / "code")
+    asleep()
+
+    # Only what changed.
+    size = len(ctl("state")["boxes"][k]["files"])
+    a.say("kilo was asked"), a.shows("FAKE REPLY")
+    (work / "tool/a.txt").write_text("tool, changed\n"), g("commit", "-qam", "more in tool", d=work / "tool"), (work / "tool/loose.txt").unlink(), (work / "tool/new.txt").write_text("new\n")
+    talk = lambda: next(box.glob(f".claude/projects/*/{b_id}.jsonl"))
+    check("after two quiet minutes the copy is brought up to date", bool(wait(lambda: "kilo was asked" in talk().read_text() and (hidden / "whole").exists(), 200)) and talk().read_bytes() == next((S / "cfg/projects").glob(f"*/{b_id}.jsonl")).read_bytes())
+    check("with the code as it is here now", text(there / "tool/a.txt") == "tool, changed\n" and g("log", "-1", "--format=%s", d=there / "tool") == "more in tool" and g("status", "--porcelain", d=there / "tool") == "?? new.txt" == g("status", "--porcelain", d=work / "tool"), g("status", "--porcelain", d=there / "tool"))
+    sent = [f.split("/")[-1] for f in ctl("state")["boxes"][k]["files"][size:]]
+    check("only what changed went there", [f for f in sent if f.startswith("code-")] and all(f.startswith("code-1.bundle") or not f.startswith("code-") for f in sent), str(sent))
+    check("the code is the same one, and there is still no token", text(hidden / "code") == code and not (hidden / "token").exists())
+    wait(lambda: puts()[-1]["synced"], 20), asleep()
+
+    # A new file that looks like a secret.
+    (work / "lib/prod.pem").write_text("x\n"), a.say("lima was asked"), time.sleep(1)
+    check("a new file that may hold a secret stops it, and that is said", told(a, "bravo is not copied to the cloud any more", seconds=200) and a.shows(r"lib/prod\.pem may hold a secret", 5) and "lima" not in talk().read_text() and not (there / "lib/prod.pem").exists(), a.screen()[-900:])
+    a.say("/lumid:sessions")
+    check("the list says so", a.shows("NOT copied any more, because", 10), a.screen()[-900:])
+    (work / "lib/prod.pem").unlink()
+
+    # Gone in the middle of a turn.
+    a.say("SLOW mike was asked"), wait(lambda: puts()[-1]["state"] == "working", 11)
+    check("Lumid hears that Claude works", puts()[-1]["state"] == "working" and not puts()[-1]["synced"], json.dumps(puts()[-1]))
+    os.kill(int(subprocess.run([*TMUX, "list-panes", "-t", "a", "-F", "#{pane_pid}"], capture_output=True, text=True).stdout), 9), wait(lambda: not a.alive(), 10)
+    gone = time.time()
+    check("as long as Lumid does not start it, the copy waits", ctl("state")["cloud"] is None and text(hidden / "code") == code)
+    ctl("start", conversation=b_id)
+    check("Lumid starts it: Claude goes on there by itself", bool(wait(lambda: (ctl("state")["cloud"] or {}).get("state") == "idle", 90)) and "The computer you worked on is gone" in talk().read_text() and "mike" not in talk().read_text(), json.dumps(ctl("state")["cloud"]))
+    check("with a code for the next time", text(hidden / "code").startswith("lc1.") and text(hidden / "code") != code)
+
+    time.sleep(max(0, gone + 152 - time.time()))  # until then Lumid takes the killed terminal for open
+    b = fresh("b")
+    check("the next terminal says so", b.shows("bravo in the cloud has finished what it was told", 90), b.screen()[-900:])
+    b.say("/lumid:sessions bravo"), b.choose("Bring it back here")
+    check("it comes home beside what was said here last", bool(wait(lambda: "went on here too while it was away" in flat(b), 60)) and b.shows("The computer you worked on is gone", 5) and "mike was asked" in next((S / "cfg/projects").glob(f"*/{b_id}.jsonl")).read_text(), b.screen()[-2500:])
+    new = b.terminal()["claude_session_id"]
+    check("and it is copied again, under its new name", new != b_id and told(b, "A copy of bravo sleeps in the cloud now", seconds=90) and list(ctl("state")["standbys"]) == [new] and len(boxes()) == 1, json.dumps(ctl("state")["standbys"]))
+    (k, _), = boxes().items()
+    asleep()
+
+    # Only the network was away.
+    ctl("mode", down=True), time.sleep(250)
+    ctl("start", conversation=new), wait(lambda: (ctl("state")["cloud"] or {}).get("state") == "idle", 2), ctl("mode", down=False, status=503)  # the prompt is there before the next word to Lumid
+    b.say("november was asked")
+    check("back in the network: the prompt waits for the question which one goes on", b.shows("Which one goes on", 20) and "november was asked" not in next((S / "cfg/projects").glob(f"*/{new}.jsonl")).read_text(), b.screen()[-1500:])
+    wait(lambda: (ctl("state")["cloud"] or {}).get("state") == "idle", 60), b.choose("Which one goes on", down=1)
+    check("this one here: the other stops, and its work is kept", told(b, "bravo goes on here, and Claude in the cloud stops", seconds=30) and bool(wait(lambda: ctl("state")["cloud"] is None and not ctl("state")["standbys"], 20)) and len(boxes()) == 1, b.screen()[-900:])
+    check("and then it takes what was said", bool(wait(lambda: "november was asked" in next((S / "cfg/projects").glob(f"*/{new}.jsonl")).read_text(), 20)) and b.shows("FAKE REPLY", 20), b.screen()[-900:])
+    ctl("mode", status=0)
+
+    # Agreed once more, and left in the middle of a turn; then finished.
+    time.sleep(1), b.say("/clear"), time.sleep(2), b.say("/lumid:sessions bravo"), b.choose("Bring it back here"), b.shows("is back from the cloud", 60)
+    told(b, "A copy of bravo sleeps in the cloud now", 2, 5)
+    b.say("/lumid:sessions send"), b.choose("Move bravo to the cloud", down=2), b.choose("Yes, until it is finished")
+    check("agreed again", told(b, "A copy of bravo sleeps in the cloud now", 2), b.screen()[-900:])
+    on = b.terminal()["claude_session_id"]
+    asleep(), ctl("mode", down=True), b.say("papa was asked"), b.shows("FAKE REPLY", 20), time.sleep(250)
+    ctl("start", conversation=on), ctl("mode", down=False)
+    b.shows("Which one goes on", 320), b.choose("Which one goes on")  # after a long silence the plugin asks Lumid every five minutes
+    check("the one in the cloud: it comes home at once, and this one is kept", bool(wait(lambda: "went on here too while it was away" in flat(b), 90)) and "papa was asked" in next((S / "cfg/projects").glob(f"*/{on}.jsonl")).read_text() and ctl("state")["cloud"] is None, b.screen()[-2500:])
+    told(b, "A copy of bravo sleeps in the cloud now", 3)
+    b.say("SLOW oscar was asked"), time.sleep(3), b.keys("C-c"), time.sleep(0.2), b.keys("C-c"), time.sleep(0.3), b.keys("C-c"), wait(lambda: not b.alive(), 15)
+    check("closed in the middle of a turn: Lumid hears that the work is not done", not b.alive() and puts()[-1]["state"] == "working", json.dumps(puts()[-1]))
+    c = fresh("c")
+    c.terminal(), c.say("/lumid:sessions bravo"), c.shows("oscar was asked", 20), time.sleep(1)
+    c.say("/lumid:done"), c.choose("Finish the Lumid session")
+    check("finished: the copy and all that Lumid knew of it are gone", bool(wait(lambda: not boxes() and not ctl("state")["standbys"], 40)), json.dumps(ctl("state")["standbys"]) + str(boxes().keys()))
+    check("no mark of ours is left in the repositories", bool(wait(lambda: "refs/lumid" not in g("for-each-ref", d=start / "tool") + g("for-each-ref", d=start / "lib"), 20)))
+    clean_after()
 
 
 def clean_after():

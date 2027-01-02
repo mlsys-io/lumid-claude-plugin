@@ -111,7 +111,7 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', ($, e, next) => {
-    if (e.agentId === undefined) lumid?.turnEnded()
+    if (e.agentId === undefined) lumid?.turnEnded(e.reason)
     return next(e)
   })
 
@@ -172,7 +172,9 @@ export const register: Register = (on, options) => {
 
   // `/mcp__lumid__open experiment:…` is how a session goes on from saved notes in a new conversation or on another machine.
   // An MCP prompt is no `command.run`: it is heard as the submitted text.
-  on('prompt.submit', ($, e, next) => {
+  on('prompt.submit', async ($, e, next) => {
+    const refusal = await lumid?.refusal(e.text).catch(() => '') ?? ''
+    if (refusal !== '') return { drop: refusal }
     const opened = /^\/mcp__lumid__open\s+(\S+)\s*$/.exec(e.text.slice(0, 300))
     if (opened) lumid?.follow(opened[1] ?? '')
     else lumid?.asked(e.text)

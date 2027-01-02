@@ -98,7 +98,7 @@ test('the folders of a session: what was written down for it, and what stands un
 
 test('the question names each repository, and what looks like a secret in it', () => {
   const none = { dirs: [], spare: [], missing: [] }
-  const r = (top: string, risky: string[] = []) => ({ top, common: '', branch: 'fix/x', head: 'abcdef1234', sent: '', loose: risky.length, risky })
+  const r = (top: string, risky: string[] = []) => ({ top, common: '', branch: 'fix/x', head: 'abcdef1234', sent: '', tree: '', loose: risky.length, risky })
   const words = (parts: ReturnType<typeof codeWords>) => parts.map(p => (typeof p === 'string' ? p : p.full))
   const two = words(codeWords([r('/w/a'), r('/w/b', ['.env'])], '/w', { ...none, spare: ['/w/_work/x/dep'], missing: ['/w/c'] }, { files: new Map([['CLAUDE.md', ''], ['.claude/skills/a/SKILL.md', '']]), kept: 1 })).join('\n')
   expect(two).toContain('in 2 repositories')

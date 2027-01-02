@@ -83,7 +83,7 @@ One terminal at a time reads how these repositories stand, at most every ten min
 | `/lumid:login` | Signs this computer in, by approving it on lum.id |
 | `/lumid:sessions` | Lists your sessions. Add a number or name to switch to one. If it is open in another terminal, it can be moved here. `asleep` lists those that sleep. `auto on` or `auto off`: whether sessions make themselves in this folder |
 | `/lumid:results [number or name]` | Shows what a session has achieved: its notes, pull requests and results. Without a name, the session of this terminal. `/lumid:results <app>/<experiment>` shows the numbers of an experiment in any of your apps |
-| `/lumid:sessions send [what to do]` | Lets this session go on in a Lumid sandbox, after asking, so that you can turn your computer off. `/lumid:sessions <name>` brings it back |
+| `/lumid:sessions send [what to do]` | Lets this session go on in a Lumid sandbox, after asking, so that you can turn your computer off. `/lumid:sessions <name>` brings it back. It also offers that the session goes on there by itself when this computer is gone |
 | `/lumid:sessions chat:<id>` | Goes on here with a chat of Lumid Studio, after asking. Studio shows the command with the id |
 | `/lumid:clone <number or name> [folder]` | Goes on here with a session of another computer, after asking: gets its branch and its notes, in a new conversation |
 | `/lumid:new <title> [--area <area>]` | Creates a session, after asking. With its own git worktree, which this terminal then moves to, or for this terminal as it is. Without an area, a small model picks one and you see it in the question |
@@ -240,10 +240,28 @@ If sending fails, for example because the computer went to sleep, nothing here h
 **When a terminal is closed by force**, or the power goes, in the middle of any of this: the next terminal on this computer finishes or ends it, usually within two minutes, and says so.
 What had not started in the cloud is here as before, and what runs there is found again.
 
+### Going on by itself when this computer is gone
+
+For a battery that runs empty, a computer that breaks, or a train without a network. It is off until you choose `Go on by itself when this computer is gone` in `/lumid:sessions send`
+and say yes to the question that follows. You are asked once for a session, and nothing moves at that moment: you go on working here.
+
+- **A copy sleeps in a sandbox of yours**, with the same things in it as when you send a session. It is brought up to date when work was quiet for two minutes, and every ten minutes
+  while Claude works, when something changed, and only with what changed. **So what Claude reads from then on leaves your computer too, without another question.**
+- **A new file that looks like holding a secret stops the copying**, and the terminal says which one. Nothing of it was sent. Remove it, name it in `.gitignore`, or agree again.
+- **It starts when Lumid has heard nothing of this terminal for five minutes and Claude was working**, also when you closed the terminal in the middle of a task. When Claude waited for you, or was
+  done, the copy just sleeps. Claude goes on from the last copy, for up to 8 hours at a time, and not more than three times without you having looked. Only running uses your credit.
+- **It has the permissions the session had when you said yes**, as for a session you send. When it needs you, it waits.
+- **No login lies in the sleeping copy**, only a code. It is not a Lumid token and opens nothing. Lumid takes it once, and only after it decided to start that copy.
+- **When you are back**, the session is offered as any other in the cloud. What was said here after the last copy is kept as a conversation of its own.
+  If only the network was away and the terminal is still open, your next prompt waits until you chose which one goes on. The other one is kept too.
+- **It ends** with `/lumid:done`, with `Stop going on by itself` in `/lumid:sessions send`, in Studio, or when the session goes to sleep. The copy and its code are deleted then.
+  End it before you remove the plugin. `/lumid:sessions` shows which sessions have it and when each was last copied.
+
 ## What is sent to Lumid
 
 Only while a token is set. **Your code is sent only by `/lumid:check` and `/lumid:preview`**, after you agreed
-for that repository, **and by `/lumid:sessions send`**, which asks every time and also sends the conversation.
+for that repository, **and by `/lumid:sessions send`**, which asks every time and also sends the conversation. Only when you chose there that the session
+goes on by itself, both are sent again and again until you end that.
 
 | What | When | Where it goes |
 |---|---|---|
@@ -261,6 +279,8 @@ for that repository, **and by `/lumid:sessions send`**, which asks every time an
 | The preview's link, with its key | While a preview runs, for sessions tied to Lumid | lum.id, shown only to you, kept 30 days or until the preview stops |
 | **The whole conversation, your code with changes that are not committed, and Claude's memory of the project** | `/lumid:sessions send`, after you agree, each time | A sandbox at Lumid, deleted when you bring the session back, and at the latest 30 days after its time. What runs there is recorded as described above |
 | That session's name, the machine's name, the sandbox, and whether Claude works, waits or is done | While a session is in the cloud | lum.id, kept until you bring it back, 31 days at most |
+| **The same three, again each time something changed** | After you chose in `/lumid:sessions send` that the session goes on by itself: after two quiet minutes, or every ten | A sandbox at Lumid that sleeps, deleted when you end that or finish the session |
+| The same facts about that copy, and when it was last brought up to date | With each copy, and when Claude begins or ends working | lum.id, until you end it |
 | For a chat of Studio that you opened here: this machine's name, and the session that it became | When you open it, and when that changes | lum.id, with the chat |
 | Your report, as shown to you | `/lumid:report`, after you agree | lum.id |
 
@@ -298,7 +318,7 @@ line above the prompt says so. It cannot recognise every secret, for example an 
 ```
 claude plugin validate .
 claude plugin test .
-python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --sleep, --cloud, --cloud-again, --cloud-trouble, --cloud-many, --cloud-sleep, --killed, --talk, --chat, which can run at the same time
+python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --sleep, --cloud, --cloud-again, --cloud-trouble, --cloud-many, --cloud-sleep, --killed, --standby, --talk, --chat, which can run at the same time
 ```
 
 The last one runs the real Claude Code in tmux with a throwaway home, config and token, against the small servers in `tests/fake`. It makes no real

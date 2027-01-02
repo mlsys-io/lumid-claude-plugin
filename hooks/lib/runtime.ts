@@ -35,6 +35,7 @@ import { Talk, TOOLS } from './talk'
 
 const SAVE_EVERY = 10 * 60_000
 const HOUSEKEEPING = 15_000
+const DOING = { busy: 'working', waiting: 'waiting', idle: 'idle' } as const
 const LOOK = 2_000
 const TITLE_TAIL = 512 * 1024
 const SIGN_IN = 'Type /lumid:login to sign in.'
@@ -116,6 +117,15 @@ export class Runtime {
   private listed: string[] = []
   private shown = ''
   private isKeeping = false
+  /** A prompt was taken, and its turn has not ended. */
+  private isWorking = false
+  /** When the last turn ended, and when the last one that was stopped. */
+  private quietSince = 0
+  private cutAt = 0
+  /** The end of the turn after which the last copy was made. */
+  private copiedFor = 0
+  /** When Lumid last heard of this conversation in this terminal. */
+  private heardAt = 0
   /** The session that /lumid:clone is getting. */
   private cloning: string | null = null
   private isCloneStopped = false
@@ -254,6 +264,14 @@ export class Runtime {
         return isOpen
       },
       bind: (id, binding) => this.bind(id, binding),
+      open: ref => {
+        const { sessionId } = this
+        void (async () => {
+          if (!(await this.leave(sessionId, () => false))) return
+          const o = await this.open(`local-${ref}`, ref)
+          if (o.isSaid !== true && (o.status !== 'done' || o.reason !== '')) host.log(o.reason)
+        })().catch(() => {})
+      },
     })
     this.chats = new Chats({
       host, home: this.home, xpUrl: this.settings.xpUrl,
@@ -341,6 +359,8 @@ export class Runtime {
     const id = await this.host.session.id()
     if (id === this.sessionId) return
     this.sessionId = id
+    this.heardAt = 0
+    this.isWorking = false
     this.root = await this.host.session.root()
     this.name = ''
     this.rows = []
@@ -428,7 +448,21 @@ export class Runtime {
   // ---- what happens in the session. These run inside hooks, so they only remember and return.
 
   /** Claude is asked something. A terminal can be closed by force at any moment, so the next one knows from now on that notes may be missing. */
-  asked(text: string): void { if (!/^\s*[/!]/.test(text)) this.owe() }
+  asked(text: string): void {
+    if (/^\s*[/!]/.test(text)) return
+    this.isWorking = true
+    this.owe()
+  }
+
+  /** A prompt waits while it is not known whether this session or the one that began in the cloud by itself goes on. What to say instead of
+   *  taking it, or ''. */
+  async refusal(text: string): Promise<string> {
+    const standby = this.cloud?.standby
+    if (standby === undefined || /^\s*[/!]/.test(text)) return ''
+    const id = this.sessionId
+    const isOpen = standby.asking !== null || await standby.isTaken(id, (await this.host.clock.now()) - this.heardAt).catch(() => false)
+    return isOpen ? standby.settle(id) : ''
+  }
 
   private owe(): void {
     if (this.api === null || this.binding === null) return
@@ -454,8 +488,10 @@ export class Runtime {
     try { return { isOk: true, text: await this.talk.workOn(input) } } catch (error) { return { isOk: false, text: this.explain(error) } }
   }
 
-  turnEnded(): void {
+  turnEnded(reason = 'answer'): void {
     if (this.api === null) return
+    this.isWorking = false
+    void this.host.clock.now().then(now => { this.quietSince = now; if (reason === 'aborted') this.cutAt = now })
     this.owe()
     void (async () => {
       this.rows = await this.host.session.messages({ last: 60 }).then(r => r ?? this.rows)
@@ -505,6 +541,9 @@ export class Runtime {
       }
     }
     if (this.runs !== null) work.push(this.runs.end(Math.min(ms, 1_000)))
+    // Claude Code ends the turn first when it is closed in the middle of one, and that work is not done.
+    const isCut = this.isWorking || (await this.host.clock.now()) - this.cutAt < 3_000
+    if (isOnline && this.cloud !== null) work.push(this.cloud.standby.tell(this.sessionId, this.state === 'waiting' ? 'waiting' : isCut ? 'working' : 'idle').catch(() => {}))
     if (isOnline) work.push(this.api.call('DELETE', `/me/terminals/${this.terminalId}`, undefined, Math.min(ms, 800)).catch(() => {}))
     if (work.length > 0) await Promise.race([Promise.allSettled(work), this.host.clock.sleep(ms).catch(() => {})])
   }
@@ -528,6 +567,10 @@ export class Runtime {
       asked = answer.next_poll_sec
       this.failures = 0
       this.rejected = ''
+      const id = this.sessionId
+      const silence = (await this.host.clock.now()) - this.heardAt
+      this.heardAt = await this.host.clock.now()
+      void this.byItself(id, silence).catch(() => {})
       this.onRequest(answer.request)
     } catch (error) {
       const status = error instanceof ApiError ? error.status : 0
@@ -536,6 +579,14 @@ export class Runtime {
     }
     await this.draw().catch(() => {})
     this.pollIn(nextDelay(this.failures, asked))
+  }
+
+  /** For a session that goes on in the cloud by itself: did it, while nobody heard of this terminal? And Lumid hears what Claude does. */
+  private async byItself(id: string, silence: number): Promise<void> {
+    const standby = this.cloud?.standby
+    if (standby === undefined) return
+    if (await standby.isTaken(id, silence)) await standby.settle(id)
+    else if (!this.isWakeDue && id === this.sessionId) await standby.tell(id, DOING[this.state])
   }
 
   /** A last word on this session before the terminal lets go of it, so that Studio does not keep a dead link. */
@@ -639,6 +690,13 @@ export class Runtime {
       if (this.chat !== '' && this.failures === 0) await this.chats?.tell(this.chat, id, this.binding?.ref ?? '', this.machine).catch(() => {})
       await this.runs?.look().catch(() => {})
       await this.cloud?.look().catch(() => {})
+      if (this.cloud !== null && this.failures === 0 && !this.swapper.isPending && id === this.sessionId) {
+        const { standby } = this.cloud
+        const doing = DOING[await this.readState()]
+        void standby.look(id, doing, this.quietSince, this.copiedFor !== this.quietSince)
+        if (doing !== 'working' && now - this.quietSince > 150_000) this.copiedFor = this.quietSince
+        void standby.check(now, async b => (await this.base()).sessions.find(s => s.id === b.experiment)?.isActive === false).catch(() => {})
+      }
       if (this.isWakeDue && this.failures === 0) void this.wakeUp()
       void this.sleeper?.look()
       await this.draw()
@@ -995,6 +1053,7 @@ export class Runtime {
       ...(resting.length > 0 ? ['Asleep (opening one wakes it):', ...lines(resting, rows.length)] : []),
       ...(asleep.length > resting.length ? [`and ${asleep.length - resting.length} more${isAll ? '' : ': /lumid:sessions asleep'}`] : []),
       ...(await this.cloud?.restLines().catch(() => []) ?? []),
+      ...(await this.cloud?.standby.lines().catch(() => []) ?? []),
       ...(over.length > 0 ? [finishedLine(over)] : []),
       'Switch with /lumid:sessions <number or name>. See what one achieved with /lumid:results <number or name>. Let this one go on in the cloud with /lumid:sessions send.',
       ...(rows.some(n => n.claude_sessions.length > 0 && !n.claude_sessions.some(c => c.machine === this.machine)) ? ['One from another computer goes on here with /lumid:clone <number or name>.'] : []),
@@ -1337,6 +1396,7 @@ export class Runtime {
       const ended = /^status:.*$/m.test(spec) ? spec.replace(/^status:.*$/m, 'status: concluded') : `${spec.replace(/\n*$/, '\n')}status: concluded\n`
       return ws.commit([main, notes], { [`experiments/${b.experiment}.yaml`]: ended, [`notes/${b.experiment}.md`]: text }, `done: ${b.experiment}\n`)
     })
+    await this.cloud?.standby.endAll(b.ref)
     const preview = await this.runs?.stopPreview()
     if (this.runs?.preview === null) await this.reportNow()
     await this.host.store.delete(`bind:${this.sessionId}`)

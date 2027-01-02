@@ -28,6 +28,7 @@ BARE = ROOT / "git" / "me" / "workspace.git"
 LOCK = threading.Lock()
 TERMINALS, REQUESTS, ANSWERS, WORK, FEEDBACK = {}, {}, {}, {}, []
 BOXES, JOBS, REFUSED = {}, {}, []
+STANDBYS, PUTS = {}, []  # by conversation; what was said of them
 MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "refuse_start": False, "templates": ["common"], "full": [], "stall": "", "life": 8 * 3600, "role": "user", "old": False}
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = r"[a-z0-9][a-z0-9_-]{0,62}"
@@ -151,8 +152,18 @@ class Handler(BaseHTTPRequestHandler):
                     return self.answer(401, {})
                 q = json.loads(body)
                 CLOUD["session"].update(state=q["state"], needs=q["needs"])
-                CLOUD["states"].append(q["state"])
+                CLOUD["states"].append(q["state"] + (", time up" if q.get("time_up") else ""))
                 return self.answer(200, {"next_state_sec": 60})
+        if u.path == "/api/v1/me/cloud-standby/exchange":  # the code, and nothing else
+            with LOCK:
+                code = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                s = next((s for s in STANDBYS.values() if s["_code"] == code), None)
+                if s is None:
+                    return self.answer(404, {})
+                if not s["session_id"] or CLOUD["token"]:
+                    return self.answer(202, {"wait_sec": 1})
+                s["_code"], CLOUD["token"] = "lc1.me." + uuid.uuid4().hex, "lm_pat_live_" + uuid.uuid4().hex
+                return self.answer(200, {"session": CLOUD["session"], "token": CLOUD["token"], "code": s["_code"], "next_state_sec": 60})
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self.answer(401, {"error": "token"})
         if u.path == "/mcp/":
@@ -248,6 +259,30 @@ class Handler(BaseHTTPRequestHandler):
                 CLOUD["session"] = {"id": str(uuid.uuid4()), **body, "started_at": stamp(now), "ends_at": stamp(now + MODE["life"]), "state": "starting", "needs": "", "last_seen": stamp(now)}
                 CLOUD["token"] = "lm_pat_live_" + uuid.uuid4().hex
                 return self.answer(201, {"session": CLOUD["session"], "token": CLOUD["token"], "next_state_sec": 60})
+            if path == "/cloud-standby" and method == "GET":
+                return self.answer(200, {"standbys": [{k: v for k, v in s.items() if k != "_code"} for s in STANDBYS.values()]})
+            if m := re.fullmatch(rf"/cloud-standby/({UUID})(/seen)?", path):
+                old = STANDBYS.get(m[1])
+                if method == "PUT":
+                    PUTS.append({"conversation": m[1], **body})
+                    if set(body) != {"agreed", "sandbox_id", "name", "ref", "machine", "state", "synced", "new_code"} or body["state"] not in ("working", "waiting", "idle") or body["sandbox_id"] not in BOXES:
+                        return self.answer(400, {})
+                    if CLOUD["session"] and CLOUD["session"]["claude_session_id"] == m[1]:
+                        return self.answer(409, {"session": CLOUD["session"]})
+                    if old is None and not body["agreed"]:
+                        return self.answer(404, {})
+                    is_code = old is None or body["new_code"] or old["sandbox_id"] != body["sandbox_id"]
+                    s = STANDBYS[m[1]] = {"id": str(uuid.uuid4()), "starts": 0, "problem": "", "_code": "", **(old or {}), "claude_session_id": m[1], "session_id": "", **{k: body[k] for k in ("sandbox_id", "name", "ref", "machine", "state")}}
+                    if is_code:
+                        s["_code"] = "lc1.me." + uuid.uuid4().hex
+                    return self.answer(201 if old is None else 200, {"standby": s, **({"code": s["_code"]} if is_code else {})})
+                if old is None:
+                    return self.answer(404, {})
+                if method == "DELETE":
+                    del STANDBYS[m[1]]
+                    if CLOUD["session"] and CLOUD["session"]["id"] == old["session_id"]:
+                        CLOUD.update(session=None, token="")
+                return self.answer(200, {"ok": True, "sandbox_id": old["sandbox_id"]})
             if method == "DELETE" and path.startswith("/cloud-sessions/"):
                 if not CLOUD["session"] or path.rsplit("/", 1)[1] != CLOUD["session"]["id"]:
                     return self.answer(404, {})
@@ -434,11 +469,17 @@ class Handler(BaseHTTPRequestHandler):
                 BOXES[q["id"]].update(q["set"])
             if what == "cloud":  # what lum.id does by itself: puts one to sleep, or forgets it
                 CLOUD["session"] = {**CLOUD["session"], **q} if q else None
+            if what == "start":  # lum.id found that the computer is gone
+                s = STANDBYS[q["conversation"]]
+                stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+                CLOUD.update(token="", session={"id": str(uuid.uuid4()), **{k: s[k] for k in ("sandbox_id", "claude_session_id", "ref", "name", "machine")}, "ends_at": stamp(time.time() + MODE["life"]), "state": "starting", "needs": "", "by_itself": True})
+                s["session_id"] = CLOUD["session"]["id"]
+                BOXES[s["sandbox_id"]].update(state="running", timeout=MODE["life"])
             if what == "chat":
                 CHATS.setdefault(q["id"], {"app": "", "memory": {}, "title": ""}).update(q["set"])
             if what == "mode":
                 MODE.update(q)
-            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "repos": REPOS, "refused": REFUSED, "chats": {k: c.get("told", []) for k, c in CHATS.items()}, "feedback": FEEDBACK, "logins": list(LOGINS.values()), "cloud": CLOUD["session"], "cloud_token": CLOUD["token"], "cloud_states": CLOUD["states"],
+            return self.answer(200, {"terminals": {k: dict(v) for k, v in TERMINALS.items()}, "answers": ANSWERS, "work": WORK, "repos": REPOS, "refused": REFUSED, "standbys": STANDBYS, "puts": PUTS, "chats": {k: c.get("told", []) for k, c in CHATS.items()}, "feedback": FEEDBACK, "logins": list(LOGINS.values()), "cloud": CLOUD["session"], "cloud_token": CLOUD["token"], "cloud_states": CLOUD["states"],
                                      "boxes": {k: {n: v for n, v in b.items() if n != "pieces"} for k, b in BOXES.items()}})
 
     def serve_git(self, u, body):

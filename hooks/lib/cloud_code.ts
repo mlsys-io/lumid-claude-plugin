@@ -21,7 +21,7 @@ export const ACTS = /(?:^|\/)(?:\.claude|\.vscode|\.idea|\.husky|\.githooks|\.de
 
 /** One repository as it was sent. `sent` is `head` with everything on top that was not in a commit. */
 export type Repo = { top: string; branch: string; head: string; sent: string }
-export type Found = Repo & { common: string; loose: number; risky: string[] }
+export type Found = Repo & { common: string; loose: number; risky: string[]; tree: string }
 /** What the sandbox says about one repository. */
 export type BackRepo = { head: string; work: string; branch: string; others: string[]; changed: boolean; file: string } | { error: string }
 export type Folders = { dirs: string[]
@@ -149,7 +149,7 @@ export class Code {
     const files = (await this.git(top, ['ls-tree', '-r', '--name-only', '-z', sent])).split('\0').filter(Boolean)
     // Names only: what git found is never printed or read.
     const hits = (await this.git(top, ['grep', '-l', '-z', '-I', '-E', '-e', KEYS, sent, '--'], { fine: 1 })).split('\0').filter(Boolean).map(l => l.slice(sent.length + 1))
-    return { top, common, branch, head, sent, loose: loose.length, risky: [...new Set([...files.filter(f => KEY_FILE.test(f)), ...hits])].sort() }
+    return { top, common, branch, head, sent, tree, loose: loose.length, risky: [...new Set([...files.filter(f => KEY_FILE.test(f)), ...hits])].sort() }
   }
 
   /** What Claude reads at every start in a folder that is no repository: its CLAUDE.md and its skills, also through links. Text only. */
@@ -176,16 +176,33 @@ export class Code {
 
   /** The last commits of each, packed as `code-<number>.tar.gz`. Answers the names. */
   async pack(repos: readonly Found[], conversation: string, dir: string): Promise<string[]> {
-    await each(repos, 3, async (r, i) => {
-      const ref = this.ref(conversation, i)
-      const bare = `${dir}/code-${i}`
-      await this.git(r.top, ['update-ref', ref, r.sent]) // so that git keeps it until it is back
-      await this.git('/', ['init', '--quiet', '--bare', '--template=', bare])
-      const from = `file://${r.common.split('/').map(encodeURIComponent).join('/')}`
-      await this.git(bare, ['fetch', '--quiet', '--no-tags', '--depth', '50', from, `${ref}:refs/lumid/sent`], { timeoutMs: 300_000 })
-      await this.sh('tar -czf "$1.tar.gz" -C "$1" . && rm -rf "$1"', bare)
-    })
+    await each(repos, 3, (r, i) => this.packOne(r, i, conversation, dir))
     return repos.map((_, i) => `code-${i}.tar.gz`)
+  }
+
+  private async packOne(r: Found, i: number, conversation: string, dir: string): Promise<void> {
+    const ref = this.ref(conversation, i)
+    const bare = `${dir}/code-${i}`
+    await this.git(r.top, ['update-ref', ref, r.sent]) // so that git keeps it until it is back
+    await this.git('/', ['init', '--quiet', '--bare', '--template=', bare])
+    const from = `file://${r.common.split('/').map(encodeURIComponent).join('/')}`
+    await this.git(bare, ['fetch', '--quiet', '--no-tags', '--depth', '50', from, `${ref}:refs/lumid/sent`], { timeoutMs: 300_000 })
+    await this.sh('tar -czf "$1.tar.gz" -C "$1" . && rm -rf "$1"', bare)
+  }
+
+  /** Only what the other side does not have: nothing of a repository that did not change, and new commits alone where that is possible. Answers the names. */
+  async packChanges(repos: readonly Found[], conversation: string, dir: string, last: readonly Repo[]): Promise<string[]> {
+    const names: string[] = []
+    await each(repos, 3, async (r, i) => {
+      const was = last.find(l => l.top === r.top)
+      if (was !== undefined && was.sent === r.sent && was.head === r.head && was.branch === r.branch) return
+      const ref = this.ref(conversation, i)
+      await this.git(r.top, ['update-ref', ref, r.sent])
+      const isSmall = was !== undefined && await this.git(r.top, ['bundle', 'create', '--quiet', `${dir}/code-${i}.bundle`, ref, `^${was.sent}`]).then(() => true, () => false)
+      if (!isSmall) await this.packOne(r, i, conversation, dir)
+      names.push(`code-${i}.${isSmall ? 'bundle' : 'tar.gz'}`)
+    })
+    return names
   }
 
   async forget(tops: readonly string[], conversation: string): Promise<void> {

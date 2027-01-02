@@ -34,7 +34,7 @@ test('a plain question of any length fits, and every printed part does too', () 
 
 const name = (i: number) => `a-repository-with-a-very-long-name-${String(i).padStart(2, '0')}-${'x'.repeat(50)}`
 const worst: Found[] = Array.from({ length: 12 }, (_, i) => ({
-  top: `/home/somebody/${'deep/'.repeat(25)}_work/some-session/${i}-${name(i)}`, common: '', branch: `feat/${'b'.repeat(80)}`, head: 'abcdef1234', sent: '', loose: 400, risky: Array.from({ length: 30 }, (_, n) => `${'config/'.repeat(10)}secret-${n}.env`),
+  top: `/home/somebody/${'deep/'.repeat(25)}_work/some-session/${i}-${name(i)}`, common: '', branch: `feat/${'b'.repeat(80)}`, head: 'abcdef1234', sent: '', tree: '', loose: 400, risky: Array.from({ length: 30 }, (_, n) => `${'config/'.repeat(10)}secret-${n}.env`),
 }))
 
 test('the worst question to send a session: it fits, and keeps what matters', async () => {

@@ -10,7 +10,7 @@
 import type { Binding } from '../../types'
 import type { Api } from './api'
 import { ApiError } from './api'
-import type { BackRepo, Found, Repo } from './cloud_code'
+import type { BackRepo, Folders, Found, Repo } from './cloud_code'
 import { cloneWords, Code, codeWords, count, mb, sessionFolders, SYSTEM } from './cloud_code'
 import { GitError } from './git'
 import type { Host } from './host'
@@ -22,20 +22,21 @@ import type { Job, Sandboxes } from './sandbox'
 import { CHUNK, each, SandboxError } from './sandbox'
 import { assertClean } from './secrets'
 import { compact, readEnd } from './sleep'
+import { BY_ITSELF, NOT_BY_ITSELF, Standby, standbyWords, YES } from './standby'
 import type { Outcome } from './swap'
 
-const HOURS = 8
+export const HOURS = 8
 const KEPT = 30 * 24 * 3600 // seconds a paused sandbox is kept: the most there is
 const SENDING = 45 * 60_000
 const MOST = 200 * CHUNK // 105 MB packed
 const MOST_TALK = 500_000_000
 const PIECE = 180_000 // one sandbox_read_file, with room to spare
 const MOST_BACK = 100_000_000
-const FOLDER = '/home/user/.lumid-cloud'
+export const FOLDER = '/home/user/.lumid-cloud'
 const READY = '/opt/claude-code' // where the template has some versions of Claude Code
 /** The template was refused, not the person: it is not known, or no server has it ready yet. Only for the common one do these count. */
 const isTemplate = (error: unknown) => error instanceof SandboxError && error.code !== '' && (['no_capacity', 'burst_queue'].includes(error.code) || /template/.test(`${error.code} ${error.message}`))
-const RUNNER = `python3 -I ${FOLDER}/cloud_runner.py`
+export const RUNNER = `python3 -I ${FOLDER}/cloud_runner.py`
 const DAY = 24 * 3_600_000
 const MOST_THERE = 5
 const BEAT = 10_000
@@ -47,6 +48,7 @@ const SKIP = 'Send it, and run commands without asking'
 const COMPACT = 'Compact it first'
 const BRING = 'Bring it back'
 const ON = 'Go on in the cloud'
+const TEXTS = ['conversation.gz', 'memory.json', 'workspace.json']
 export const NOTE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,120}\.md$/
 /** What Claude Code needs to go on. Other lines, such as the permission mode, are this machine's own business. */
 const ROWS = new Set(['user', 'assistant', 'attachment', 'system', 'last-prompt'])
@@ -79,6 +81,8 @@ export type Sent = {
 } & Partial<Repo> // in place of `repos`, from version 0.11.0
 /** What is to be ended although nobody waits for it: tried until Lumid says it is gone. */
 type Bin = { id: string; sandbox: string; after: number
+  /** The conversation whose copy, which waited for this computer to go away, is over. */
+  standby?: string
   /** The label of a sandbox whose id is not known yet. */
   key?: string
   /** Whoever works on it says so all the time, so it need not be waited for until `after`. */
@@ -90,10 +94,11 @@ type Rest = Sent & { rest: { what: string; why: string }[] }
 type Extra = { what: 'clone' | 'files'; path: string; remote: string; names: string[]; count: number; file: string; error: string }
 type Back = { files: Record<string, { size: number; sha256: string }>; grown: boolean; repos: BackRepo[]; extras: Extra[]; state: { state?: string; needs?: string; why?: string } }
 type Facts = Awaited<ReturnType<Host['session']['facts']>>
-type Parcel = Pick<Sent, 'conversation' | 'file' | 'root' | 'memoryDir' | 'mode'> & {
+export type Parcel = Pick<Sent, 'conversation' | 'file' | 'root' | 'memoryDir' | 'mode'> & {
   repos: Found[]; workspace: Map<string, string>; binding: Binding; notes: Map<string, string>; model: string; say: string; skips: boolean; isCompacted: boolean
 }
 type Me = { stop: boolean; isStarting: boolean }
+type Gathered = { root: string; file: string; size: number; folders: Folders; repos: Found[]; workspace: { files: Map<string, string>; kept: number }; memoryDir: string; notes: Map<string, string>; kept: number }
 
 export type CloudDeps = {
   host: Host
@@ -110,12 +115,14 @@ export type CloudDeps = {
   /** Opens it here again, when this terminal is still empty. */
   reopen: (sessionId: string) => Promise<boolean>
   bind: (sessionId: string, binding: Binding) => Promise<void>
+  /** Leaves this conversation and opens the session, as after /lumid:sessions. */
+  open: (ref: string) => void
 }
 
 class Stopped extends Error {}
 
 const awayKey = (conversation: string) => `cloud:${conversation}`
-const binKey = (sandbox: string) => `cloud-bin:${sandbox}`
+export const binKey = (sandbox: string) => `cloud-bin:${sandbox}`
 const beatKey = (what: string) => `cloud-beat:${what}`
 const restKey = (ref: string) => `cloud-rest:${ref}`
 const reposOf = (s: Sent): Repo[] => s.repos ?? [{ top: s.top ?? '', branch: s.branch ?? '', head: s.head ?? '', sent: s.sent ?? '' }]
@@ -208,9 +215,12 @@ export class Cloud {
   /** To be said once the conversation is open again. */
   private news = ''
 
+  /** The conversation that the person said is to come home. */
+  private agreedToBring = ''
   private readonly code: Code
+  readonly standby: Standby
 
-  constructor(private readonly d: CloudDeps) { this.code = new Code(d.host, d.home) }
+  constructor(private readonly d: CloudDeps) { this.code = new Code(d.host, d.home); this.standby = new Standby(d, this) }
 
   get isSending(): boolean { return this.current !== null }
 
@@ -259,7 +269,7 @@ export class Cloud {
   }
 
   /** The one that this conversation, or this sandbox, belongs to. */
-  private async there(what: string): Promise<Session | null> {
+  async there(what: string): Promise<Session | null> {
     return (await this.status()).all.find(s => s.claude_session_id === what || s.sandbox_id === what) ?? null
   }
 
@@ -274,7 +284,7 @@ export class Cloud {
   }
 
   /** Says all the time that somebody is at it, until the work is done. `what` is the sandbox, or its label while it has no name. */
-  private async beating<T>(what: () => string, work: () => Promise<T>): Promise<T> {
+  async beating<T>(what: () => string, work: () => Promise<T>): Promise<T> {
     const { store, clock } = this.d.host
     let isOver = false
     const said = new Set<string>()
@@ -295,7 +305,7 @@ export class Cloud {
     }
   }
 
-  private async isHeld(what: string): Promise<boolean> {
+  async isHeld(what: string): Promise<boolean> {
     const at = await this.d.host.store.get(beatKey(what))
     return typeof at === 'number' && Math.abs((await this.d.host.clock.now()) - at) < SILENT
   }
@@ -371,46 +381,70 @@ export class Cloud {
     if ((await host.store.get(restKey(binding.ref))) !== undefined) return `Some of ${binding.experiment} is still in the cloud from the last time. Get it first: /lumid:sessions ${binding.experiment}`
 
     const conversation = await host.session.id()
-    const root = await host.session.root()
-    const file = await host.session.transcriptPath()
-    if (file === '' || !(await host.fs.exists(file))) return 'Nothing was said in this conversation yet, so there is nothing to go on with.'
-    const { size } = await host.fs.stat(file)
-    if (size > MOST_TALK) return `The conversation is ${mb(size)}; ${mb(MOST_TALK)} is the most that can be sent.`
-    const top = (await this.code.git(root, ['rev-parse', '--show-toplevel'], { fine: 128 })).trim()
-    if (top === '' && SYSTEM.test(root)) return `${root} cannot have the same place in a sandbox, so a session of this folder cannot go.`
-    const folders = await sessionFolders(host, conversation, binding.experiment, root)
-    const repos = await this.code.look([...(top === '' ? [] : [root]), ...folders.dirs])
-    const workspace = top === '' ? await this.code.workspace(root) : { files: new Map<string, string>(), kept: 0 }
+    const g = await this.gather(conversation, binding)
+    if ('no' in g) return g.no
+    const { root, file, size, folders, repos, workspace, memoryDir, notes, kept } = g
     const { model: here, isLong } = await this.ending(file, size)
     const { model, words: who } = await this.modelThere(here)
     // One that is not known here is taken as the strictest.
     const mode = MODES[facts.mode] ?? 'manual'
     const keys = Number((await this.sh('grep -a -c -E -e "$2" -- "$1" || test $? = 1', file, KEYS)).trim()) || 0
-    const projects = file.replace(/\/[^/]+\/[^/]+$/, '')
-    const own = repos.find(r => r.top === top)
-    const memoryDir = `${projects}/${projectKey(own === undefined ? root : own.common.endsWith('/.git') ? own.common.slice(0, -5) : own.top)}/memory`
-    const { notes, kept } = await this.memory(memoryDir)
     const say = words === '' ? 'Continue with the next steps.' : words
 
     const terms = this.terms(mode, facts, who)
-    const answer = await d.ask([
-      head('Move', binding.experiment, ' to the cloud', say),
-      'These leave this computer:',
+    const stand = await this.standby.of(conversation)
+    // Not offered by a Lumid that does not know it. Agreed once, it can be stopped, and agreed again when a new file may hold a secret.
+    const byItself = stand !== null && stand.held.length === 0 ? NOT_BY_ITSELF : await this.standby.list().then(l => (l === null ? '' : BY_ITSELF), () => '')
+    const wanted = [...terms.choices, ...(isLong ? [COMPACT] : []), ...(byItself === '' ? [] : [byItself])]
+    const choices = wanted.length < 4 ? [...wanted, 'Cancel'] : wanted // a dialog has room for four
+    const what: Part[] = [
       { rank: 4, full: `  The whole conversation (${mb(size)}): what you and Claude wrote, and the files and command output that Claude read.${keys > 0 ? ` CAREFUL: ${count(keys, 'place', 'places')} in it look like a key or password.` : ''}`,
         short: `  The whole conversation (${mb(size)}), with what Claude read.${keys > 0 ? ` CAREFUL: ${count(keys, 'place', 'places')} in it look like a key or password.` : ''}` },
       ...codeWords(repos, root, folders, workspace),
       `  Claude's memory of this project: ${count(notes.size, 'note', 'notes')}${kept > 0 ? `; ${kept} more that look like holding a key stay here` : ''}.`,
       { rank: 5, full: 'Your logins, settings, MCP servers and background commands stay here. Claude there cannot push to GitHub.', short: 'Your logins and settings stay here. Claude there cannot push.' },
+    ]
+    const answer = await d.ask([
+      head('Move', binding.experiment, ' to the cloud', say),
+      'These leave this computer:',
+      ...what,
       ...terms.lines,
       ...(isLong ? [{ rank: 8, full: `This conversation is long. With "${COMPACT}", Claude goes on there from a summary that is made here first. That uses less, and it remembers less. The whole conversation still goes along.`,
         short: `"${COMPACT}": Claude there goes on from a summary. The whole conversation still goes along.` }] : []),
-    ], [...terms.choices, ...(isLong ? [COMPACT] : []), 'Cancel'])
+      ...(byItself === BY_ITSELF ? [`"${BY_ITSELF}" moves nothing now, and asks you first.`] : byItself === '' ? [] : ['It goes on there by itself when this computer is gone, as you chose before.']),
+      ...(choices.includes('Cancel') ? [] : ['Press Esc to leave everything as it is.']),
+    ], choices)
+    if (answer === NOT_BY_ITSELF) { await this.standby.end(conversation); return `${binding.experiment} does not go on by itself any more. Its copy in the cloud is deleted.` }
+    if (answer === BY_ITSELF) {
+      const { lines } = this.terms(mode, { ...facts, canSkip: false }, who)
+      if (await d.ask(standbyWords(binding.experiment, what, lines), [YES, 'Cancel']) !== YES) return 'Nothing was sent.'
+      await this.standby.agree({ ...g, workspace: workspace.files, conversation, binding, model, mode, say, skips: false, isCompacted: false })
+      return `From now on ${binding.experiment} goes on in the cloud by itself when this computer is gone. The first copy is made now; you can go on working.`
+    }
     if (!terms.choices.includes(answer) && !(isLong && answer === COMPACT)) return 'Nothing was sent.'
     const skips = answer === SKIP
     const parcel: Parcel = { repos, workspace: workspace.files, conversation, file, root, memoryDir, mode, model, binding, notes, say, skips, isCompacted: answer === COMPACT }
     this.current = { stop: false, isStarting: false }
     host.clock.after(200, () => void this.transfer(parcel)) // this command must end before the conversation can be left
     return `Sending ${binding.experiment} to the cloud${skips ? ', where Claude runs commands without asking' : ''}. Leave this computer on until it says that it arrived.`
+  }
+
+  /** Everything of this conversation that would go, as it is now. */
+  async gather(conversation: string, binding: Binding): Promise<Gathered | { no: string }> {
+    const { host } = this.d
+    const root = await host.session.root()
+    const file = await host.session.transcriptPath()
+    if (file === '' || !(await host.fs.exists(file))) return { no: 'Nothing was said in this conversation yet, so there is nothing to go on with.' }
+    const { size } = await host.fs.stat(file)
+    if (size > MOST_TALK) return { no: `The conversation is ${mb(size)}; ${mb(MOST_TALK)} is the most that can be sent.` }
+    const top = (await this.code.git(root, ['rev-parse', '--show-toplevel'], { fine: 128 })).trim()
+    if (top === '' && SYSTEM.test(root)) return { no: `${root} cannot have the same place in a sandbox, so a session of this folder cannot go.` }
+    const folders = await sessionFolders(host, conversation, binding.experiment, root)
+    const repos = await this.code.look([...(top === '' ? [] : [root]), ...folders.dirs])
+    const workspace = top === '' ? await this.code.workspace(root) : { files: new Map<string, string>(), kept: 0 }
+    const own = repos.find(r => r.top === top)
+    const memoryDir = `${file.replace(/\/[^/]+\/[^/]+$/, '')}/${projectKey(own === undefined ? root : own.common.endsWith('/.git') ? own.common.slice(0, -5) : own.top)}/memory`
+    return { root, file, size, folders, repos, workspace, memoryDir, ...await this.memory(memoryDir) }
   }
 
   /** What holds for every start there, and what can be answered. */
@@ -456,10 +490,9 @@ export class Cloud {
             await d.notice(`Sending ${name} to the cloud`)
           }
           const { sent, job } = await this.inFolder(async dir => {
-            const [talk, code] = await Promise.all([this.packTalk(p.file, dir), this.code.pack(p.repos, p.conversation, dir), ...Object.entries({ memory: p.notes, workspace: p.workspace }).map(([file, texts]) =>
-              host.fs.write(`${dir}/${file}.json`, JSON.stringify(Object.fromEntries([...texts].map(([n, t]) => [n, base64(t)])))))])
+            const [talk, code] = await Promise.all([this.packTalk(p.file, dir), this.code.pack(p.repos, p.conversation, dir), this.packTexts(p, dir)])
             await ready
-            const files = ['conversation.gz', 'memory.json', 'workspace.json', ...code]
+            const files = [...TEXTS, ...code]
             await this.upload(box, dir, files, isStopped)
             return this.setUp(p, box, talk, files, isStopped)
           })
@@ -485,6 +518,52 @@ export class Cloud {
     }
   }
 
+  // ---- a copy that waits, in which nothing is started
+
+  /** The first one, in a sandbox of its own. */
+  async copyOut(p: Parcel, key: string, made: (id: string) => void): Promise<Sent> {
+    let box = ''
+    await this.ready(p, key, () => false, id => { box = id; made(id) })
+    return this.inFolder(async dir => {
+      const [talk, code] = await Promise.all([this.packTalk(p.file, dir), this.code.pack(p.repos, p.conversation, dir), this.packTexts(p, dir)])
+      const files = [...TEXTS, ...code]
+      await this.upload(box, dir, files, () => false)
+      return (await this.setUp(p, box, talk, files, () => false)).sent
+    })
+  }
+
+  /** What changed since `last`, or everything again when that is null. The sandbox looks at all of it first, and then puts it in place at once. */
+  async copyChanges(p: Parcel, box: string, last: Sent | null, next: (sent: Sent) => Promise<void>): Promise<Sent> {
+    const { boxes, host } = this.d
+    return this.inFolder(async dir => {
+      const was = last !== null && (await this.sha(p.file, last.size)) === last.sha ? last.size : 0
+      const [talk, code] = await Promise.all([this.packTalk(p.file, dir, was), this.code.packChanges(p.repos, p.conversation, dir, last?.repos ?? []), this.packTexts(p, dir)])
+      const files = [...TEXTS, ...code]
+      const { sent, job } = await this.note(p, box, talk)
+      if ((sent.repos ?? []).some(r => !last?.repos?.some(l => l.top === r.top))) await this.places(box, p)
+      await boxes.run(box, `cd ${FOLDER} && rm -rf up next && mkdir next`)
+      await this.upload(box, dir, files, () => false)
+      await boxes.write(box, `${FOLDER}/next/job.json`, JSON.stringify({ ...job, id: '', ends: 0, from: was }), { mode: '0600' })
+      await boxes.write(box, `${FOLDER}/next/home.json`, base64(JSON.stringify(sent)), { isBase64: true, mode: '0600' })
+      await next(sent)
+      await this.job(box, `set -e; umask 077; cd ${FOLDER}; for f in ${files.join(' ')}; do cat up/$f.* > next/$f; done; rm -rf up; ${RUNNER} sync`, 10, () => false)
+      await host.store.set(beatKey(box), await host.clock.now())
+      return sent
+    })
+  }
+
+  async forgetBox(box: string, p: Parcel): Promise<void> {
+    await this.forget(p.conversation, box)
+    await this.code.forget(p.repos.map(r => r.top), p.conversation)
+  }
+
+  /** The person said that the one in the cloud goes on, so nobody asks again. */
+  bringNow(conversation: string, ref: string): void { this.agreedToBring = conversation; this.d.open(ref) }
+
+  private async packTexts(p: Parcel, dir: string): Promise<void> {
+    for (const [file, texts] of Object.entries({ memory: p.notes, workspace: p.workspace })) await this.d.host.fs.write(`${dir}/${file}.json`, JSON.stringify(Object.fromEntries([...texts].map(([n, t]) => [n, base64(t)]))))
+  }
+
   private async ready(p: Parcel, key: string, isStopped: () => boolean, made: (id: string) => void): Promise<void> {
     const { boxes, host } = this.d
     const bin = { id: '', sandbox: '', after: (await host.clock.now()) + SENDING, key, beats: true, conversation: p.conversation, tops: p.repos.map(r => r.top) } satisfies Bin
@@ -507,6 +586,11 @@ export class Cloud {
     const version = /^\d+\.\d+\.\d+/.exec((await host.process.run([exe, '--version'], { cwd: '/', timeoutMs: 10_000 }).catch(() => null))?.stdout ?? '')?.[0]
     const get = (v: string) => `npm install -g --prefix ${FOLDER}/claude --no-audit --no-fund @anthropic-ai/claude-code@${v}`
     await this.putRunner(box)
+    await this.places(box, p)
+    await this.job(box, version === undefined ? get('latest') : `if [ -x ${READY}/${version}/claude ]; then mkdir -p ${FOLDER}/claude/bin && ln -sf ${READY}/${version}/claude ${FOLDER}/claude/bin/claude; else ${get(version)} || ${get('latest')}; fi`, 10, isStopped)
+  }
+
+  private async places(box: string, p: Parcel): Promise<void> {
     // The code lies at the same paths as here, so that the paths in the conversation are right. Folders between the start folder and a
     // repository belong to Claude too, or it could not make another one there.
     const places = new Set([p.root, ...p.repos.flatMap(r => {
@@ -514,16 +598,16 @@ export class Cloud {
       return [r.top, ...parts.map((_, i) => `${p.root}/${parts.slice(0, i + 1).join('/')}`)]
     })])
     const list = [...places].map(sure).join(' ')
-    await boxes.run(box, `mkdir -p ${list} && chown user: ${list}`, 'root')
-    await this.job(box, version === undefined ? get('latest') : `if [ -x ${READY}/${version}/claude ]; then mkdir -p ${FOLDER}/claude/bin && ln -sf ${READY}/${version}/claude ${FOLDER}/claude/bin/claude; else ${get(version)} || ${get('latest')}; fi`, 10, isStopped)
+    await this.d.boxes.run(box, `mkdir -p ${list} && chown user: ${list}`, 'root')
   }
 
-  private async putRunner(box: string): Promise<void> {
+  async putRunner(box: string): Promise<void> {
     const { boxes, host } = this.d
     await boxes.write(box, `${FOLDER}/cloud_runner.py`, await host.fs.read(`${host.pluginRoot}/hooks/cloud_runner.py`))
   }
 
-  private async packTalk(file: string, dir: string): Promise<{ size: number; sha: string }> {
+  /** `from`: how much of it is there already. */
+  private async packTalk(file: string, dir: string, from = 0): Promise<{ size: number; sha: string }> {
     const { fs, clock } = this.d.host
     // Claude Code may still be writing the last of it.
     for (let last = -1, i = 0; i < 10; i++) {
@@ -535,7 +619,7 @@ export class Cloud {
     const copy = `${dir}/conversation`
     await this.sh('cp "$1" "$2"', file, copy)
     const facts = { size: (await fs.stat(copy)).size, sha: await this.sha(copy) }
-    await this.sh('gzip "$1"', copy)
+    await this.sh('tail -c "+$2" "$1" | gzip > "$1.gz" && rm "$1"', copy, String(from + 1))
     return facts
   }
 
@@ -555,10 +639,9 @@ export class Cloud {
     })
   }
 
-  /** Everything in its place there, ready for a start. */
-  private async setUp(p: Parcel, box: string, talk: { size: number; sha: string }, files: readonly string[], isStopped: () => boolean): Promise<{ sent: Sent; job: object }> {
+  /** What this machine keeps of it, and what the sandbox is to do. */
+  private async note(p: Parcel, box: string, talk: { size: number; sha: string }): Promise<{ sent: Sent; job: object }> {
     const { d } = this
-    if (isStopped()) throw new Stopped()
     const repos = p.repos.map(({ top, branch, head, sent }) => ({ top, branch, head, sent }))
     const own = repos.find(r => p.root === r.top || p.root.startsWith(`${r.top}/`))
     const job = {
@@ -571,6 +654,14 @@ export class Cloud {
       id: '', sandbox: box, name: p.binding.experiment, binding: p.binding, conversation: p.conversation, file: p.file, size: talk.size, sha: talk.sha,
       root: p.root, repos, memoryDir: p.memoryDir, memory, mode: p.mode,
     }
+    return { sent, job }
+  }
+
+  /** Everything in its place there, ready for a start. */
+  private async setUp(p: Parcel, box: string, talk: { size: number; sha: string }, files: readonly string[], isStopped: () => boolean): Promise<{ sent: Sent; job: object }> {
+    const { d } = this
+    if (isStopped()) throw new Stopped()
+    const { sent, job } = await this.note(p, box, talk)
     await d.boxes.write(box, `${FOLDER}/job.json`, JSON.stringify({ ...job, id: '', ends: 0 }), { mode: '0600' })
     await d.boxes.write(box, `${FOLDER}/home.json`, base64(JSON.stringify(sent)), { isBase64: true, mode: '0600' })
     await this.job(box, `set -e; umask 077; cd ${FOLDER}; mkdir -p in; for f in ${files.join(' ')}; do cat up/$f.* > in/$f; done; rm -rf up; ${RUNNER} setup`, 10, isStopped)
@@ -692,12 +783,12 @@ export class Cloud {
     await boxes.setTimeout(s.sandbox, 60).catch(() => {})
   }
 
-  private async awaken(box: string): Promise<void> {
+  async awaken(box: string, seconds = SENDING / 1000): Promise<void> {
     const { boxes } = this.d
     const state = await boxes.state(box)
     if (state === 'gone') throw new SandboxError('', 'its sandbox is gone')
-    if (state === 'paused') await boxes.resume(box, SENDING / 1000)
-    else await boxes.setTimeout(box, SENDING / 1000)
+    if (state === 'paused') await boxes.resume(box, seconds)
+    else await boxes.setTimeout(box, seconds)
   }
 
   // ---- what a terminal left behind that is gone
@@ -746,12 +837,14 @@ export class Cloud {
 
   /** What this machine knows of it. When that was lost, Lumid's record and a note in the sandbox tell it again, and each part of that note is
    *  checked against what is here: Claude could have changed it there. */
-  private async find(conversation: string): Promise<Sent | null> {
+  async find(conversation: string): Promise<Sent | null> {
     const known = await this.sent(conversation)
     if (known !== null) return known
     const { boxes, host, machine } = this.d
     const there = await this.there(conversation)
     if (there === null || there.machine !== machine() || (await host.store.get(binKey(there.sandbox_id))) !== undefined) return null
+    const own = await this.standby.claim(there)
+    if (own !== null) { await host.store.set(awayKey(conversation), own); return own }
     const box = there.sandbox_id
     const state = await boxes.state(box)
     if (state === 'gone') return null
@@ -765,10 +858,10 @@ export class Cloud {
     const file = `${projects}/${projectKey(s.root)}/${conversation}.jsonl`
     const held = (await host.store.get(`bind:${conversation}`)) as Binding | undefined
     if (!(await host.fs.exists(file)) || held === undefined) return null
-    const own = (await this.code.git(s.root, ['rev-parse', '--show-toplevel', '--path-format=absolute', '--git-common-dir'], { fine: 128 }).catch(() => '')).split('\n')
-    const allowed = [own[0], ...(await sessionFolders(host, conversation, held.experiment, s.root)).dirs]
+    const place = (await this.code.git(s.root, ['rev-parse', '--show-toplevel', '--path-format=absolute', '--git-common-dir'], { fine: 128 }).catch(() => '')).split('\n')
+    const allowed = [place[0], ...(await sessionFolders(host, conversation, held.experiment, s.root)).dirs]
     for (const [i, r] of s.repos.entries()) if (!allowed.includes(r.top) || !(await this.code.isSent(r, i, conversation))) return null
-    const common = own[1]?.endsWith('/.git') ? own[1].slice(0, -5) : own[0]
+    const common = place[1]?.endsWith('/.git') ? place[1].slice(0, -5) : place[0]
     const sent: Sent = {
       id: there.id, sandbox: box, name: held.experiment, binding: held, conversation, file, size: s.size, sha: s.sha, root: s.root, repos: s.repos.map(({ top, branch, head, sent: all }) => ({ top, branch, head, sent: all })),
       memoryDir: `${projects}/${projectKey(common || s.root)}/memory`, memory: typeof s.memory === 'object' && s.memory !== null ? s.memory : {}, mode: 'manual', ends: Date.parse(there.ends_at) || 0,
@@ -792,16 +885,20 @@ export class Cloud {
     await this.d.api().call('DELETE', `/me/cloud-sessions/${id}`, undefined, 10_000).catch(error => { if (!(error instanceof ApiError && error.status === 404)) throw error })
   }
 
-  private async empty(bin: Bin): Promise<void> {
+  private async endStandby(conversation: string): Promise<void> {
+    await this.d.api().call('DELETE', `/me/cloud-standby/${conversation}`, undefined, 10_000).catch(error => { if (!(error instanceof ApiError && error.status === 404)) throw error })
+  }
+
+  async empty(bin: Bin): Promise<void> {
     const { boxes, host } = this.d
     const made = bin.sandbox !== '' ? [bin.sandbox] : bin.key === undefined ? [] : await boxes.labelled('cloud_key', bin.key)
     // Its terminal may have gone before it could write down what Lumid answered.
     const id = bin.id || (made[0] === undefined ? '' : (await this.there(made[0]))?.id ?? '')
     // Both at once: for some seconds Lumid may still take the token of a session that has ended.
-    const done = await Promise.allSettled([id === '' ? null : this.endRecord(id), ...made.map(box => boxes.kill(box, 2))])
+    const done = await Promise.allSettled([id === '' ? null : this.endRecord(id), bin.standby === undefined ? null : this.endStandby(bin.standby), ...made.map(box => boxes.kill(box, 2))])
     if (!done.every(r => r.status === 'fulfilled')) return
     if (bin.conversation !== undefined) await this.code.forget(bin.tops ?? [], bin.conversation)
-    await host.store.delete(binKey(bin.sandbox || bin.key || bin.id))
+    await host.store.delete(binKey(bin.sandbox || bin.key || bin.id || bin.standby || ''))
   }
 
   // ---- back
@@ -832,12 +929,17 @@ export class Cloud {
       if (state === 'gone') {
         const answer = await d.ask(`${s.name} was in the cloud, but its sandbox is gone, and what Claude did there with it. Open the conversation as it was when you sent it?`, ['Open it', 'Cancel'])
         if (answer !== 'Open it') return cancelled
+        await this.standby.cameHome(conversation, conversation)
         await this.forget(conversation, s.sandbox)
         return { sessionId: conversation }
       }
       const how = now ?? { state: 'ended', needs: '', kept_until: '' }
       const isBusy = how.state === 'busy' || how.state === 'starting'
-      const answer = await d.ask(`${s.name} ${whereWords(how)}. Bring it back here?${isBusy ? ' Claude there stops at once, also in the middle of something; you can tell it to go on here.' : ` Or give it another ${HOURS} hours there.`}`, [BRING, ...(isBusy ? [] : [ON]), 'Leave it there'])
+      const stand = await this.standby.of(conversation)
+      const isAgreed = this.agreedToBring === conversation
+      this.agreedToBring = ''
+      const answer = isAgreed ? BRING : await d.ask(`${s.name} ${whereWords(how)}. Bring it back here?${isBusy ? ' Claude there stops at once, also in the middle of something; you can tell it to go on here.' : ` Or give it another ${HOURS} hours there.`}${stand === null ? '' : ' Back here, it is copied again and goes on by itself when this computer is gone, as you chose.'}`, [BRING, ...(isBusy ? [] : [ON]), 'Leave it there'])
+      await this.standby.looked(conversation)
       if (answer === ON && !isBusy) {
         const facts = await host.session.facts()
         const agreed = await this.agreeToGoOn(s, '', facts)
@@ -854,6 +956,7 @@ export class Cloud {
         await this.putRunner(s.sandbox) // one from an earlier version answers in an earlier form
         await this.job(s.sandbox, `${RUNNER} stop`, 3, isStopped)
         const back = await this.inFolder(dir => this.land(s, dir, isStopped))
+        await this.standby.cameHome(conversation, back.sessionId)
         if (back.rest.length > 0) await this.keepRest({ ...s, rest: back.rest })
         else {
           await this.code.forget(reposOf(s).map(r => r.top), conversation)
@@ -1079,7 +1182,7 @@ export class Cloud {
     this.isFirstLook = false
     if (isFirst) await this.sh('find "$1" -mindepth 1 -maxdepth 1 -mmin +60 -exec rm -rf {} + 2>/dev/null || :', `${this.d.home}/.lumid/tmp`).catch(() => {}) // of a terminal that is gone
     await this.tidy()
-    const isAway = (await host.store.keys()).some(k => k.startsWith('cloud:'))
+    const isAway = (await host.store.keys()).some(k => k.startsWith('cloud:') || k.startsWith('standby:'))
     if ((!isAway && !isFirst) || this.current !== null) return
     for (const there of (await this.status()).all) {
       if ((there.machine === machine() || isAway) && (await this.find(there.claude_session_id).catch(() => null)) !== null) await this.tell(there)
@@ -1108,16 +1211,16 @@ const MOVING = 'Another terminal is moving it at this moment. Try again in a min
 
 const said = (error: unknown) => (error instanceof Stopped ? 'Cancelled.' : `That did not work: ${error instanceof Error && error.message !== '' ? error.message : 'unknown'}.`)
 
-const utf8 = (data: string) => new TextDecoder().decode(Uint8Array.from(atob(data), c => c.charCodeAt(0)))
+export const utf8 = (data: string) => new TextDecoder().decode(Uint8Array.from(atob(data), c => c.charCodeAt(0)))
 
-const base64 = (text: string) => {
+export const base64 = (text: string) => {
   const bytes = new TextEncoder().encode(text)
   let out = ''
   for (let i = 0; i < bytes.length; i += 30_000) out += btoa(String.fromCharCode(...bytes.subarray(i, i + 30_000)))
   return out
 }
 
-async function digest(text: string): Promise<string> {
+export async function digest(text: string): Promise<string> {
   const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
   return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('')
 }
