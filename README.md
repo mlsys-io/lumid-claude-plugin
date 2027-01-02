@@ -216,10 +216,13 @@ session: it can use the model through Lumid and nothing else, and ends with the 
 Lumid keeps a record of what runs in the sandbox and of what Claude is asked and answers there, for 30 days unless you changed that. You and Lumid's admins can read it.
 
 - **Who answers there:** for Lumid admins, the Claude model you use here. For everybody else it is DeepSeek, an open model that Lumid runs, and not Claude: Lumid gives real Claude models to its admins only. It is slower, and weaker at hard work. The question says which one it will be.
-- **Permissions** are as they were here, but auto mode does not work there: Claude then edits files by itself and asks before commands. Nobody answers for you: when Claude has a question, the session waits until you bring it back.
+- **In Studio** you can read along while it runs, answer its questions, write to it, stop it, and wake it. Only you can, signed in with your browser. A session that was sent before version 0.14.0 can be read and stopped there; bring it back once to write to it.
+- **Permissions** are as they were here, but auto mode does not work there: Claude then edits files by itself and asks before commands. When Claude has a question, the session waits for you, also over its sleep: answer it in Studio, or bring the session back.
 - **What a command there can do:** a command that you allowed, or that runs without asking, is a program of the same user as Claude. It cannot answer Claude's questions for you. But it can change every file in that
   sandbox, also those that start and watch Claude, and read the session's own login, which can use the model and nothing else. So look at a command before you allow it, as you would here.
-- **Settings of your repository that start programs**, such as hooks in `.claude/settings.json`, count there as you sent them. When something in `.claude` or `.mcp.json` was changed there, hooks, helper programs and MCP servers stay off at the next start.
+- **Settings of your repository that start programs**, such as hooks in `.claude/settings.json`, count there as you sent them, so your own guards go on. A change of them there never counts while Claude works, except in the text of a
+  script that a hook starts. And when something in `.claude` or `.mcp.json` was changed there, hooks, helper programs and MCP servers stay off from the next start, and what the settings allow is asked. `/lumid:sessions` and Studio say so,
+  and the terminal tells you when it is back, because at home the change counts. A hook's script outside `.claude` is not looked at. In a start folder that is no repository the comparison is with a list in the sandbox itself, which a command there could change too.
 - **Or without asking:** the question also offers `Send it, and run commands without asking`. Then Claude there changes files and runs every command by itself, so it can finish while you are away, and nobody checks the commands first. It has your code, the conversation and the internet, but none of your logins. It is never chosen for you, counts for that one time, and the session has its usual permissions again when it is back. It is not offered where your organization's settings forbid it.
 - **Time:** at most 8 hours. Claude ends two minutes before that, and the sandbox then sleeps for 30 days with everything in it. When Claude is done or waits and
   this computer is on, the terminal says so and the sandbox goes to sleep at once. `/lumid:sessions` says until when it is kept, and warns in the last five days.
@@ -253,7 +256,7 @@ and say yes to the question that follows. You are asked once for a session, and 
 - **A new file that looks like holding a secret stops the copying**, and the terminal says which one. Nothing of it was sent. Remove it, name it in `.gitignore`, or agree again.
 - **It starts when Lumid has heard nothing of this terminal for five minutes and Claude was working**, also when you closed the terminal in the middle of a task. When Claude waited for you, or was
   done, the copy just sleeps. Claude goes on from the last copy, for up to 8 hours at a time, and not more than three times without you having looked. Only running uses your credit.
-- **It has the permissions the session had when you said yes**, as for a session you send. When it needs you, it waits.
+- **It has the permissions the session had when you said yes**, as for a session you send. When it needs you, it waits: answer it in Studio, or bring it back.
 - **No login lies in the sleeping copy**, only a code. It is not a Lumid token and opens nothing. Lumid takes it once, and only after it decided to start that copy.
 - **When you are back**, the session is offered as any other in the cloud. What was said here after the last copy is kept as a conversation of its own.
   If only the network was away and the terminal is still open, your next prompt waits until you chose which one goes on. The other one is kept too.
@@ -321,6 +324,7 @@ line above the prompt says so. It cannot recognise every secret, for example an 
 ```
 claude plugin validate .
 claude plugin test .
+python3 -I tests/talk_test.py         # the program in a cloud session, with the real Claude Code and a scripted model
 python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --sleep, --cloud, --cloud-again, --cloud-trouble, --cloud-many, --cloud-safe, --cloud-sleep, --killed, --standby, --talk, --chat, which can run at the same time
 ```
 

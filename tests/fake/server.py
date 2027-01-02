@@ -151,7 +151,7 @@ class Handler(BaseHTTPRequestHandler):
                 if self.headers.get("Authorization") != f"Bearer {CLOUD['token']}" or not CLOUD["token"]:
                     return self.answer(401, {})
                 q = json.loads(body)
-                CLOUD["session"].update(state=q["state"], needs=q["needs"])
+                CLOUD["session"].update(state=q["state"], needs=q["needs"], settings_off=bool(q.get("settings_off")))
                 CLOUD["states"].append(q["state"] + (", time up" if q.get("time_up") else ""))
                 return self.answer(200, {"next_state_sec": 60})
         if u.path == "/api/v1/me/cloud-standby/exchange":  # the code, and nothing else

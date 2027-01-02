@@ -3,7 +3,7 @@
     "plugin": "npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && claude plugin validate . && claude plugin test .",
     "e2e": {
       "docker": true,
-      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 tests/e2e.py"
+      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux git make nodejs npm python3 >/dev/null && npm install -g --prefix /tmp/c --no-audit --no-fund @anthropic-ai/claude-code && export PATH=/tmp/c/bin:$PATH && python3 -I tests/talk_test.py && python3 tests/e2e.py"
     },
     "e2e-later-login": {
       "docker": true,

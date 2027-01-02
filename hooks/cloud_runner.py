@@ -2,7 +2,7 @@
 
     python3 -I cloud_runner.py setup     puts the code, the conversation and Claude's memory in their places
     python3 -I cloud_runner.py run       lets Claude go on until it is done, has a question, or its time is up
-    python3 -I cloud_runner.py stop      ends Claude, and waits until it has ended
+    python3 -I cloud_runner.py stop      ends Claude, and waits until it has ended; `stop home` also keeps Studio from starting it again
     python3 -I cloud_runner.py again     makes it ready for another `run`, with everything as it was left
     python3 -I cloud_runner.py collect   writes what is to come home into out/, and prints what that is
     python3 -I cloud_runner.py sync      brings a copy up to date with what lies in next/
@@ -11,6 +11,7 @@
 Everything is in one folder, FOLDER: in/ is what came from home, job.json says what to do, token is the session's own
 lum.id token (it can use Claude and nothing else), state.json is how it stands, out/ is what goes home.
 A copy that waits has no token, only code: good for one token, once, when lum.id decided that Claude goes on here.
+What Studio reads and says while Claude works is in cloud_talk.py, which lies beside this file.
 
 The code lies at the same paths as at home, so that the paths in the conversation are right. Home writes its own version of
 this file over an older one before it uses it, so job.json can be from before sessions had more than one repository.
@@ -21,6 +22,7 @@ import datetime
 import fcntl
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -40,9 +42,7 @@ FOLDER = Path(os.environ.get("LUMID_CLOUD_FOLDER") or Path.home() / ".lumid-clou
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,120}\.md")
 SKIP = {".git", ".lumid-cloud", ".cache", ".npm", ".local", ".venv", "node_modules", "__pycache__"}
 TIME_UP = "the time was up"
-# Settings that start a program without a question. They are switched off when a file with settings did not come from home.
-QUIET = {"apiKeyHelper": "", "awsAuthRefresh": "", "awsCredentialExport": "", "gcpAuthRefresh": "", "otelHeadersHelper": "", "disableAllHooks": True}
-QUIET_ENV = ("ANTHROPIC_BASE_URL", "PATH", "BASH_ENV", "ENV", "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONSTARTUP", "GIT_SSH_COMMAND")
+OFF = "the hooks, MCP servers and allowed commands of its settings are off, because .claude or .mcp.json was changed there"
 STOP_BEFORE = 120  # seconds: Claude ends before the sandbox pauses, so that it never pauses in the middle of a sentence
 
 
@@ -162,18 +162,39 @@ def digest(path, most=None):
     return h.hexdigest()
 
 
-def is_changed(j):
-    """Whether Claude, or a command it ran, wrote settings here. Those of the person's own repository are as they were sent."""
+def own_repo(j, at):
+    """The repository that was sent which this folder is in."""
+    return max((Path(r["top"]) for r in repos(j) if Path(r["top"]) in (at, *at.parents)), key=lambda t: len(t.parts), default=None)
+
+
+def settings_files(j):
+    """Where Claude Code finds settings when it starts in this folder."""
     root = Path(j["root"])
-    own = next((r for r in repos(j) if Path(r["top"]) in (root, *root.parents)), None)
-    if own:
-        where = ["--", *(f":(top,glob)**/{n}" for n in (".claude", ".claude/**", ".mcp.json"))]
-        if git(own["top"], "diff", "--name-only", "--no-ext-diff", "--no-textconv", own["sent"], *where) or git(own["top"], "ls-files", "--others", *where):
-            return True
-    for at in {root, *root.parents, Path.home()}:
-        if own and Path(own["top"]) in (at, *at.parents):
-            continue
-        if any(os.path.lexists(at / n) for n in (".claude/settings.json", ".claude/settings.local.json", ".mcp.json")):
+    return [at / n for at in {root, *root.parents, Path.home()} for n in (".claude/settings.json", ".claude/settings.local.json", ".mcp.json")]
+
+
+def is_changed(j):
+    """Whether Claude, or a command it ran, wrote settings or skills here. Those of the person are as they were sent."""
+    glob = lambda *names: ["--", *(f":(top,glob)**/{n}" for n in names), ":(top,exclude,glob)**/__pycache__/**"]
+    names, all = (".claude/settings.json", ".claude/settings.local.json", ".mcp.json"), glob(".claude", ".claude/**", ".mcp.json")
+    index = {"GIT_INDEX_FILE": str(FOLDER / "index")}  # its own: in the other one a file can be marked as never changed
+    others = ("ls-files", "--others")
+    try:
+        for r in repos(j):
+            (FOLDER / "index").unlink(missing_ok=True)
+            git(r["top"], "read-tree", r["sent"], env=index)
+            # What git ignores did not come from home and can be a log; only as settings does it count.
+            if (git(r["top"], "diff", "--name-only", "--no-ext-diff", "--no-textconv", r["sent"], *all, env=index)
+                    or git(r["top"], *others, "--exclude-standard", *all, env=index) or git(r["top"], *others, *glob(*names), env=index)):
+                return True
+    except (SystemExit, OSError):
+        return True
+    if any(os.path.lexists(f) for f in settings_files(j) if own_repo(j, f.parent) is None):
+        return True  # only its CLAUDE.md and skills came from a start folder that is no repository
+    root = Path(j["root"])
+    if own_repo(j, root) is None:
+        is_there = {str(f.relative_to(root)): f.read_bytes() for f in (root / ".claude/skills").rglob("*") if f.is_file() and "__pycache__" not in f.parts}
+        if is_there != {n: t for n, t in workspace().items() if n.startswith(".claude/")}:
             return True
     try:
         mine = json.loads((Path.home() / ".claude.json").read_text())
@@ -182,6 +203,26 @@ def is_changed(j):
         return False
     except (OSError, ValueError, AttributeError):
         return True
+
+
+def settings(j):
+    """All that is written in them now, and what they allow without a question."""
+    found, allowed = {}, []
+    for f in settings_files(j):
+        try:
+            v = json.loads(f.read_text())
+            found.update(v)
+            allowed += [r for r in v["permissions"]["allow"] if isinstance(r, str)]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return found, allowed
+
+
+def talk_part():
+    spec = importlib.util.spec_from_file_location("cloud_talk", Path(__file__).with_name("cloud_talk.py"))  # -I: this folder is not on the path
+    part = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(part)
+    return part
 
 
 class Run:
@@ -193,20 +234,25 @@ class Run:
         self.told = threading.Event()
         self.over = threading.Event()
         self.lock = threading.Lock()
+        self.is_off = is_changed(self.job)
+        self.talk = talk_part().Talk(FOLDER, self, conversation(self.job))
 
     def turn(self, what, needs=""):
         with self.lock:
             if self.now != (what, needs):
                 self.now = (what, needs)
-                say(state=what, needs=needs, why=self.why)
+                why = self.why or (OFF if self.is_off else "")
+                say(state=what, needs=needs, why=why)
+                self.talk.state(what, needs, why)
                 self.told.set()
 
     def report(self):
         """Tells lum.id how it stands: at once when that changes, else every minute. False when lum.id says it is over."""
         what, needs = self.now
+        is_to_go_on = what == "ended" and self.why == TIME_UP and not self.talk.asks  # a question stays open for the person
         req = urllib.request.Request(
             f"{self.job['lumid']}/api/v1/me/cloud-sessions/{self.job['id']}/state",
-            json.dumps({"state": what, "needs": needs, **({"time_up": True} if what == "ended" and self.why == TIME_UP else {})}).encode(),
+            json.dumps({"state": what, "needs": needs, **({"settings_off": True} if self.is_off else {}), **({"time_up": True} if is_to_go_on else {})}).encode(),
             {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}", "User-Agent": "lumid-cloud-runner"},
         )
         try:
@@ -226,11 +272,26 @@ class Run:
                 return
             time.sleep(1)
 
+    def is_time_up(self):
+        return time.time() + self.talk.late > self.job["ends"] - STOP_BEFORE
+
     def clock(self):
+        last = time.time()
         while not self.over.wait(5):
-            if time.time() > self.job["ends"] - STOP_BEFORE:
+            if self.is_time_up():
                 self.end(TIME_UP)
                 return
+            self.talk.look(time.time() - last > 30)
+            self.bury()
+            last = time.time()
+
+    def bury(self):
+        """What Claude's commands left behind belongs to this process (see Talk.begin), also when it has ended."""
+        try:
+            while (dead := os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)) and dead.si_pid != self.claude.pid:
+                os.waitpid(dead.si_pid, 0)
+        except ChildProcessError:
+            pass
 
     def end(self, why):
         self.why = self.why or why
@@ -249,58 +310,44 @@ class Run:
             "PATH": f"{Path.home()}/.lumid-cloud/claude/bin:{os.environ['PATH']}",
         }
         args = [j.get("exe") or "claude", "-p", "--verbose", "--resume", j["conversation"], "--input-format", "stream-json", "--output-format", "stream-json",
-                "--permission-prompt-tool", "stdio", "--permission-mode", j["mode"], *(["--model", j["model"]] if j.get("model") else [])]
-        if is_changed(j):
-            args += ["--strict-mcp-config", "--settings", json.dumps({**QUIET, "env": {k: env.get(k, "") for k in QUIET_ENV}})]
+                "--permission-prompt-tool", "stdio", "--permission-mode", j["mode"], *(["--model", j["model"]] if j.get("model") else []), *self.talk.args(env, self.is_off, *settings(j))]
         errors = open(FOLDER / "claude.err", "wb")
-        # Sockets, not pipes: a command that Claude runs can open a pipe under /proc/<pid>/fd, and then speak for the person.
+        # Sockets, not pipes: a command that Claude runs can open a pipe under /proc/<pid>/fd, and then answer Claude's questions itself.
         to, its_in = socket.socketpair()
         its_out, out = socket.socketpair()
         self.claude = subprocess.Popen(args, cwd=j["root"], env=env, stdin=its_in, stdout=out, stderr=errors, start_new_session=True)
         its_in.close(), out.close()
+        self.talk.begin(to)
         (FOLDER / "pid").write_text(str(os.getpid()))
         signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=self.end, args=("it was called home",)).start())
         self.turn("busy")
         reporter = threading.Thread(target=self.reporter, daemon=True)
         reporter.start()
         threading.Thread(target=self.clock, daemon=True).start()
-        first = (json.dumps({"type": "user", "message": {"role": "user", "content": j["say"]}}) + "\n").encode()
-
-        def tell():
-            try:
-                to.sendall(first)
-            except OSError:
-                pass  # Claude has ended, which the loop below sees
-        threading.Thread(target=tell, daemon=True).start()  # Claude may be slow to read, and is listened to meanwhile
-        waiting = {}
+        self.talk.say(self.talk.words(self.talk.first(j["say"], j.get("answer"))))
+        self.talk.listen()
         result = None
         for line in its_out.makefile("rb"):
             try:
                 m = json.loads(line)
             except ValueError:
                 continue
-            kind = m.get("type")
-            if kind == "control_request" and m.get("request", {}).get("subtype") == "can_use_tool":
-                # Never answered here: only the person may, at home.
-                waiting[m.get("request_id")] = str(m["request"].get("tool_name", ""))[:80]
-                self.turn("waiting", next(iter(waiting.values())))
-            elif kind == "control_cancel_request":
-                waiting.pop(m.get("request_id"), None)
-                if not waiting:
-                    self.turn("busy")
-            elif kind == "result":
+            self.talk.line(m)  # a question is never answered here: only the person may, in Studio or at home
+            if m.get("type") == "result":
                 result = m
-                break
+                if self.talk.ends_now():
+                    break
         if result is not None:
-            self.why = self.why or (f"an error, {str(result.get('result') or '')[:200]}" if result.get("is_error") else "")
-            to.close()
+            self.why = self.why or (f"an error, {str(result.get('result') or '')[:200]}" if result.get("is_error") and not self.talk.is_stopped else "")
+            self.talk.hang_up()
             try:
                 self.claude.wait(60)  # it writes the last of the conversation
             except subprocess.TimeoutExpired:
                 self.end("")
         else:
             self.claude.wait()
-            self.why = self.why or "Claude stopped with an error"
+            self.why = self.why or ("" if self.talk.is_stopped else "Claude stopped with an error")
+        self.talk.close()
         self.turn("ended" if self.why else "idle")
         self.over.set()
         self.told.clear()
@@ -375,6 +422,8 @@ def sync():
         (place / name).replace(FOLDER / "in" / name)
     put_texts(new)
     (place / "conversation").replace(talk)
+    for name in ("open.json", "rules.json", "talk.jsonl"):
+        (FOLDER / name).unlink(missing_ok=True)
     (place / "home.json").replace(FOLDER / "home.json")
     del new["from"]
     (place / "job.json").write_text(json.dumps(new))
@@ -416,8 +465,9 @@ def standby():
             write("code", answer["code"])
             write("token", answer["token"])
             session, j = answer["session"], job()
+            first = j.get("first", j["say"])  # `say` is from Studio when the person wrote to it meanwhile
             ends = datetime.datetime.fromisoformat(session["ends_at"].replace("Z", "+00:00"))
-            write("job.json", json.dumps({**j, "id": session["id"], "ends": int(ends.timestamp())}))
+            write("job.json", json.dumps({**j, "id": session["id"], "ends": int(ends.timestamp()), "first": first, "say": first, "answer": None}))
             Run().go()
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
         if work is not None:
@@ -428,7 +478,9 @@ def standby():
         time.sleep(min(60, max(1, int(answer.get("wait_sec") or 0))) if status == 202 else 1 if status == 200 else 10)
 
 
-def stop():
+def stop(home=False):
+    if home:
+        (FOLDER / "home").touch()
     try:
         pid = int((FOLDER / "pid").read_text())
         if b"cloud_runner" not in Path(f"/proc/{pid}/cmdline").read_bytes():
@@ -449,6 +501,7 @@ def again():
     if not conversation(job()).is_file():
         raise SystemExit("the conversation is not there any more")
     (FOLDER / "pid").unlink(missing_ok=True)
+    (FOLDER / "home").unlink(missing_ok=True)
     say(state="ready")
     print("ready")
 
@@ -570,7 +623,7 @@ def collect(whole=False):
             code.append({"error": str(e)[-200:] or "unknown"})
     more = extras(j, out)
     files = {p.name: {"size": p.stat().st_size, "sha256": digest(p)} for p in out.iterdir()}
-    print(json.dumps({"files": files, "grown": grown, "repos": code, "extras": more, "state": state()}))
+    print(json.dumps({"files": files, "grown": grown, "repos": code, "extras": more, "state": state(), "is_changed": is_changed(j)}))
 
 
 if __name__ == "__main__":
@@ -582,4 +635,4 @@ if __name__ == "__main__":
             raise SystemExit("Claude works there already")
         Run().go()
     else:
-        {"setup": setup, "stop": stop, "again": again, "sync": sync, "standby": standby, "collect": lambda: collect("whole" in sys.argv[2:])}[what]()
+        {"setup": setup, "stop": lambda: stop("home" in sys.argv[2:]), "again": again, "sync": sync, "standby": standby, "collect": lambda: collect("whole" in sys.argv[2:])}[what]()

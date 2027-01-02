@@ -42,6 +42,9 @@ test('an answer from Lumid is read strictly', () => {
 
 test('words', () => {
   expect(stateWords({ state: 'waiting', needs: 'Bash' })).toBe('waits for your permission to use Bash')
+  expect(stateWords({ state: 'waiting', needs: 'AskUserQuestion' })).toBe('has a question for you')
+  expect(stateWords({ state: 'asleep', needs: 'ExitPlanMode' })).toBe('has a plan for you to agree to')
+  expect(stateWords({ state: 'idle', needs: '', isOff: true })).toBe('has finished what it was told (its hooks, MCP servers and allowed commands are off there, as .claude or .mcp.json was changed)')
   expect(projectKey('/a/b.c_d')).toBe('-a-b-c-d')
 })
 

@@ -23,7 +23,7 @@ const AWAKE = 15 * 60 // seconds that the copy is up for one update
 const IN_CLOUD = 'The one in the cloud'
 const HERE = 'This one here'
 const LATER = 'Ask me later'
-const SAY = 'The computer you worked on is gone, and you go on in a copy of it in the cloud, as it was when it was last brought up to date. Background commands do not run any more, and nobody answers questions. '
+const SAY = 'The computer you worked on is gone, and you go on in a copy of it in the cloud, as it was when it was last brought up to date. Background commands do not run any more, and it can take long until somebody answers a question. '
   + 'Look at how things stand, and go on with what you were asked to do. If all of it is done already, say so and stop.'
 
 export type Doing = 'working' | 'waiting' | 'idle'

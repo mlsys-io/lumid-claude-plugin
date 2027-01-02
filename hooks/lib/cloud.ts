@@ -47,6 +47,7 @@ const SEND = 'Send it'
 const SKIP = 'Send it, and run commands without asking'
 const COMPACT = 'Compact it first'
 const BRING = 'Bring it back'
+const OFF = 'its hooks, MCP servers and allowed commands are off there, as .claude or .mcp.json was changed'
 const ON = 'Go on in the cloud'
 const TEXTS = ['conversation.gz', 'memory.json', 'workspace.json']
 export const NOTE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,120}\.md$/
@@ -62,6 +63,8 @@ const MODE_WORDS: Record<string, string> = {
 export type Session = { id: string; name: string; claude_session_id: string; sandbox_id: string; machine: string; ends_at: string; state: string; needs: string
   /** When a sandbox that sleeps is deleted; '' when Lumid does not say. */
   kept_until: string
+  /** Something in `.claude` or `.mcp.json` was changed there, so hooks and the like are off. */
+  isOff?: boolean
 }
 
 /** What this machine remembers of a session it sent. */
@@ -92,7 +95,7 @@ type Bin = { id: string; sandbox: string; after: number
 /** Parts that could not come home and stay in the sandbox: repositories by their folder, other things by their path. */
 type Rest = Sent & { rest: { what: string; why: string }[] }
 type Extra = { what: 'clone' | 'files'; path: string; remote: string; names: string[]; count: number; file: string; error: string }
-type Back = { files: Record<string, { size: number; sha256: string }>; grown: boolean; repos: BackRepo[]; extras: Extra[]; state: { state?: string; needs?: string; why?: string } }
+type Back = { files: Record<string, { size: number; sha256: string }>; grown: boolean; repos: BackRepo[]; extras: Extra[]; state: { state?: string; needs?: string; why?: string }; is_changed?: boolean }
 type Facts = Awaited<ReturnType<Host['session']['facts']>>
 export type Parcel = Pick<Sent, 'conversation' | 'file' | 'root' | 'memoryDir' | 'mode'> & {
   repos: Found[]; workspace: Map<string, string>; binding: Binding; notes: Map<string, string>; model: string; say: string; skips: boolean; isCompacted: boolean
@@ -143,11 +146,18 @@ export function readSession(v: unknown): Session | null {
     id: s.id, claude_session_id: s.claude_session_id, sandbox_id: s.sandbox_id, name: plain(s.name, 80), machine: plain(s.machine, 100),
     ends_at: plain(s.ends_at, 40), state: plain(s.state, 20), needs: plain(s.needs, 80),
     kept_until: typeof s.kept_until === 'string' && !Number.isNaN(Date.parse(s.kept_until)) ? plain(s.kept_until, 40) : '',
+    ...(s.settings_off === true ? { isOff: true } : {}),
   }
 }
 
 /** How it stands there, to go after "It ". */
-export function stateWords(s: Pick<Session, 'state' | 'needs'>): string {
+export function stateWords(s: Pick<Session, 'state' | 'needs' | 'isOff'>): string {
+  return `${standWords(s)}${s.isOff === true ? ` (${OFF})` : ''}`
+}
+
+function standWords(s: Pick<Session, 'state' | 'needs'>): string {
+  if ((s.state === 'waiting' || s.state === 'asleep') && s.needs === 'AskUserQuestion') return 'has a question for you'
+  if ((s.state === 'waiting' || s.state === 'asleep') && s.needs === 'ExitPlanMode') return 'has a plan for you to agree to'
   if (s.state === 'waiting') return `waits for your permission${s.needs === '' ? '' : ` to use ${s.needs}`}`
   if (s.state === 'idle') return 'has finished what it was told'
   if (s.state === 'asleep') return s.needs === '' ? 'is done' : `waits for your permission to use ${s.needs}`
@@ -156,7 +166,7 @@ export function stateWords(s: Pick<Session, 'state' | 'needs'>): string {
 }
 
 /** Where it is and how it stands, to go after its name. */
-export function whereWords(s: Pick<Session, 'state' | 'needs' | 'kept_until'>): string {
+export function whereWords(s: Pick<Session, 'state' | 'needs' | 'kept_until' | 'isOff'>): string {
   if (s.state !== 'asleep') return `is in the cloud, where it ${stateWords(s)}`
   return `${stateWords(s)} and sleeps in the cloud${s.kept_until === '' ? '' : `, kept until ${s.kept_until.slice(0, 10)}`}`
 }
@@ -603,7 +613,7 @@ export class Cloud {
 
   async putRunner(box: string): Promise<void> {
     const { boxes, host } = this.d
-    await boxes.write(box, `${FOLDER}/cloud_runner.py`, await host.fs.read(`${host.pluginRoot}/hooks/cloud_runner.py`))
+    for (const name of ['cloud_talk.py', 'cloud_runner.py']) await boxes.write(box, `${FOLDER}/${name}`, await host.fs.read(`${host.pluginRoot}/hooks/${name}`))
   }
 
   /** `from`: how much of it is there already. */
@@ -954,7 +964,7 @@ export class Cloud {
       const { sessionId, words } = await this.beating(() => s.sandbox, async () => {
         await this.awaken(s.sandbox)
         await this.putRunner(s.sandbox) // one from an earlier version answers in an earlier form
-        await this.job(s.sandbox, `${RUNNER} stop`, 3, isStopped)
+        await this.job(s.sandbox, `${RUNNER} stop home`, 3, isStopped)
         const back = await this.inFolder(dir => this.land(s, dir, isStopped))
         await this.standby.cameHome(conversation, back.sessionId)
         if (back.rest.length > 0) await this.keepRest({ ...s, rest: back.rest })
@@ -1001,7 +1011,8 @@ export class Cloud {
     }
     if (rest.length > 0) words.push(`NOT back yet: ${rest.map(r => `${plain(r.what, 200)} (${plain(r.why, 200)})`).join('; ')}. It is kept in the cloud, in sandbox ${s.sandbox}, for 30 days. To try again: /lumid:sessions ${s.name}`)
     const why = plain(out.state.why, 200)
-    if (why !== '' && why !== 'it was called home') words.push(`Claude had stopped there: ${why}.`)
+    if (out.state.state === 'ended' && why !== '' && why !== 'it was called home') words.push(`Claude had stopped there: ${why}.`)
+    if (out.is_changed === true) words.push('CAREFUL: something in .claude or .mcp.json was changed there, and it counts here. Look at it before you go on.')
     return { sessionId, words, rest }
   }
 
