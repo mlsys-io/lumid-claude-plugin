@@ -88,11 +88,12 @@ test('the folders of a session: what was written down for it, and what stands un
 test('the question names each repository, and what looks like a secret in it', () => {
   const none = { dirs: [], spare: [], missing: [] }
   const r = (top: string, risky: string[] = []) => ({ top, common: '', branch: 'fix/x', head: 'abcdef1234', sent: '', loose: risky.length, risky })
-  const two = codeWords([r('/w/a'), r('/w/b', ['.env'])], '/w', { ...none, spare: ['/w/_work/x/dep'], missing: ['/w/c'] }, { files: new Map([['CLAUDE.md', ''], ['.claude/skills/a/SKILL.md', '']]), kept: 1 }).join('\n')
+  const words = (parts: ReturnType<typeof codeWords>) => parts.map(p => (typeof p === 'string' ? p : p.full))
+  const two = words(codeWords([r('/w/a'), r('/w/b', ['.env'])], '/w', { ...none, spare: ['/w/_work/x/dep'], missing: ['/w/c'] }, { files: new Map([['CLAUDE.md', ''], ['.claude/skills/a/SKILL.md', '']]), kept: 1 })).join('\n')
   expect(two).toContain('in 2 repositories')
   expect(two.indexOf('CAREFUL: this file looks')).toBeGreaterThan(two.indexOf('/w/b'))
   for (const part of ['/w/a: branch fix/x, commit abcdef12', 'CLAUDE.md and 1 file of its skills', '1 file of its CLAUDE.md and skills stays', 'so not sent: dep', 'not on this computer any more, so not sent: /w/c']) expect(two).toContain(part)
-  expect(codeWords([r('/w/a')], '/w/a', none, { files: new Map(), kept: 0 })).toEqual(['  Your code: branch fix/x, commit abcdef12 with its last 50. Files that git ignores stay here.'])
+  expect(words(codeWords([r('/w/a')], '/w/a', none, { files: new Map(), kept: 0 }))).toEqual(['  Your code: branch fix/x, commit abcdef12 with its last 50. Files that git ignores stay here.'])
   expect(codeWords([], '/w', none, { files: new Map(), kept: 0 })[0]).toContain('No code')
 })
 

@@ -15,6 +15,8 @@ import { cloneWords, Code, codeWords, count, mb, sessionFolders, SYSTEM } from '
 import { GitError } from './git'
 import type { Host } from './host'
 import { KEYS } from './pack'
+import type { Part, Question } from './question'
+import { shortNames } from './question'
 import { isUuid, plain, quote } from './refs'
 import type { Job, Sandboxes } from './sandbox'
 import { CHUNK, each, SandboxError } from './sandbox'
@@ -100,7 +102,8 @@ export type CloudDeps = {
   home: string
   machine: () => string
   binding: () => Binding | null
-  ask: (question: string, options: string[]) => Promise<string>
+  /** '' when the person chose nothing. Throws when the question could not be shown. */
+  ask: (question: Question, options: string[]) => Promise<string>
   notice: (text: string | null) => Promise<void>
   /** Saves the notes and starts an empty conversation here. False when the person went on instead. */
   leave: (sessionId: string, isStopped: () => boolean) => Promise<boolean>
@@ -303,13 +306,13 @@ export class Cloud {
 
   /** Which model answers there. Lumid gives real Claude models to its admins only: for others it refuses Opus and Fable, and lets
    *  DeepSeek answer what is asked of Sonnet or Haiku. So theirs is asked for as Sonnet, and the person is told who answers. */
-  private async modelThere(here: string): Promise<{ model: string; words: string }> {
+  private async modelThere(here: string): Promise<{ model: string; words: Part }> {
     const said = (await this.d.api().call('GET', '/user').catch(() => null)) as { data?: { role?: unknown } } | null
     const role = said?.data?.role
-    const NOT = 'DeepSeek, an open model that Lumid runs, not Claude. Lumid gives real Claude models to its admins only. Expect it to be slower, and weaker at hard work'
-    if (role === 'admin' || role === 'super_admin') return { model: here, words: `${here === '' ? 'the usual Claude model' : here}${here === '' ? '' : ', as here'}` }
-    if (role === 'user') return { model: 'sonnet', words: NOT }
-    return { model: here, words: 'Lumid did not say which. Unless you are a Lumid admin, it is DeepSeek, an open model that Lumid runs, not Claude' }
+    const line = (full: string, short: string): Part => ({ rank: 10, full: `Who answers there: ${full}.`, short: `Who answers there: ${short}.` })
+    if (role === 'admin' || role === 'super_admin') return { model: here, words: `Who answers there: ${here === '' ? 'the usual Claude model' : `${here}, as here`}.` }
+    if (role === 'user') return { model: 'sonnet', words: line('DeepSeek, an open model that Lumid runs, not Claude. Lumid gives real Claude models to its admins only. Expect it to be slower, and weaker at hard work', 'DeepSeek, not Claude. Slower, and weaker at hard work') }
+    return { model: here, words: line('Lumid did not say which. Unless you are a Lumid admin, it is DeepSeek, an open model that Lumid runs, not Claude', 'Lumid did not say. Unless you are its admin, DeepSeek, not Claude') }
   }
 
   /** The model, as the end of the conversation's file has it, and whether the conversation is long enough to be summed up first. */
@@ -379,15 +382,17 @@ export class Cloud {
 
     const terms = this.terms(mode, facts, who)
     const answer = await d.ask([
-      `Move ${binding.experiment} to the cloud? Claude goes on there for up to ${HOURS} hours, also while this computer is off, and starts with: "${plain(say, 200)}"`,
+      head('Move', binding.experiment, ' to the cloud', say),
       'These leave this computer:',
-      `  The whole conversation (${mb(size)}): what you and Claude wrote, and the files and command output that Claude read.${keys > 0 ? ` CAREFUL: ${count(keys, 'place', 'places')} in it look like a key or password.` : ''}`,
+      { rank: 4, full: `  The whole conversation (${mb(size)}): what you and Claude wrote, and the files and command output that Claude read.${keys > 0 ? ` CAREFUL: ${count(keys, 'place', 'places')} in it look like a key or password.` : ''}`,
+        short: `  The whole conversation (${mb(size)}), with what Claude read.${keys > 0 ? ` CAREFUL: ${count(keys, 'place', 'places')} in it look like a key or password.` : ''}` },
       ...codeWords(repos, root, folders, workspace),
       `  Claude's memory of this project: ${count(notes.size, 'note', 'notes')}${kept > 0 ? `; ${kept} more that look like holding a key stay here` : ''}.`,
-      'Your logins, settings, MCP servers and background commands stay here. Claude there cannot push to GitHub.',
+      { rank: 5, full: 'Your logins, settings, MCP servers and background commands stay here. Claude there cannot push to GitHub.', short: 'Your logins and settings stay here. Claude there cannot push.' },
       ...terms.lines,
-      ...(isLong ? [`This conversation is long. With "${COMPACT}", Claude goes on there from a summary that is made here first. That uses less, and it remembers less. The whole conversation still goes along.`] : []),
-    ].join('\n'), [...terms.choices, ...(isLong ? [COMPACT] : []), 'Cancel'])
+      ...(isLong ? [{ rank: 8, full: `This conversation is long. With "${COMPACT}", Claude goes on there from a summary that is made here first. That uses less, and it remembers less. The whole conversation still goes along.`,
+        short: `"${COMPACT}": Claude there goes on from a summary. The whole conversation still goes along.` }] : []),
+    ], [...terms.choices, ...(isLong ? [COMPACT] : []), 'Cancel'])
     if (!terms.choices.includes(answer) && !(isLong && answer === COMPACT)) return 'Nothing was sent.'
     const skips = answer === SKIP
     const parcel: Parcel = { repos, workspace: workspace.files, conversation, file, root, memoryDir, mode, model, binding, notes, say, skips, isCompacted: answer === COMPACT }
@@ -397,15 +402,18 @@ export class Cloud {
   }
 
   /** What holds for every start there, and what can be answered. */
-  private terms(mode: string, facts: Facts, who: string): { lines: string[]; choices: string[] } {
+  private terms(mode: string, facts: Facts, who: Part): { lines: Part[]; choices: string[] } {
     const canSkip = facts.canSkip && mode !== 'bypassPermissions'
     return {
       lines: [
-        `Who answers there: ${who}.`,
+        who,
         `Permissions there: ${MODE_WORDS[mode]}${facts.mode === 'auto' ? ' (auto mode does not work there)' : MODES[facts.mode] === undefined ? '' : ', as here'}. When it has a question, it waits for you.`,
-        ...(canSkip ? [`  With "${SKIP}", Claude there changes files and runs every command by itself, and nobody checks them first. It has your code, this conversation and the internet, but none of your logins. That counts for this time only.`] : []),
-        'Lumid keeps a record of what runs there and of what Claude is asked and answers, for 30 days unless you changed that. You and Lumid\'s admins can read it.',
-        `It uses your Lumid credit for the sandbox, and your model use on Lumid.${facts.isKnown ? '' : ' Claude Code cannot tell whether your organization has data rules, so make sure that you may send this.'}`,
+        ...(canSkip ? [{ rank: 9, full: `  With "${SKIP}", Claude there changes files and runs every command by itself, and nobody checks them first. It has your code, this conversation and the internet, but none of your logins. That counts for this time only.`,
+          short: `  "${SKIP}": nobody checks first what it changes or runs. It has your code, this conversation and the internet, but none of your logins. This time only.` }] : []),
+        { rank: 7, full: 'Lumid keeps a record of what runs there and of what Claude is asked and answers, for 30 days unless you changed that. You and Lumid\'s admins can read it.',
+          short: 'Lumid records what runs and is said there, usually for 30 days. You and its admins can read it.' },
+        { rank: 6, full: `It uses your Lumid credit for the sandbox, and your model use on Lumid.${facts.isKnown ? '' : ' Claude Code cannot tell whether your organization has data rules, so make sure that you may send this.'}`,
+          short: `It uses your Lumid credit.${facts.isKnown ? '' : ' Make sure that your organization lets you send this.'}` },
       ],
       choices: canSkip ? [SEND, SKIP] : [SEND],
     }
@@ -619,10 +627,10 @@ export class Cloud {
     const say = words === '' ? 'Continue with the next steps.' : words
     const terms = this.terms(s.mode, { ...facts, mode: s.mode }, who)
     const answer = await this.d.ask([
-      `Let ${s.name} go on in the cloud? Claude goes on there for up to ${HOURS} hours, also while this computer is off, and starts with: "${plain(say, 200)}"`,
+      head('Let', s.name, ' go on in the cloud', say),
       'Only these words leave this computer. The conversation and the code are there already, as Claude left them. What you changed here in the meantime stays here.',
       ...terms.lines,
-    ].join('\n'), [...terms.choices, 'Cancel'])
+    ], [...terms.choices, 'Cancel'])
     return terms.choices.includes(answer) ? { say, model, skips: answer === SKIP } : null
   }
 
@@ -960,7 +968,8 @@ export class Cloud {
     }
     try {
       if (await boxes.state(r.sandbox) === 'gone') { await end(); return `What was left in the cloud of ${r.name} is gone: ${r.rest.map(x => plain(x.what, 200)).join(', ')}.` }
-      const answer = await d.ask(`Not all of ${r.name} came back from the cloud:\n${r.rest.map(x => `  ${plain(x.what, 200)}: ${plain(x.why, 200)}`).join('\n')}\nGet it now?`, ['Get it', 'Delete it there', 'Leave it there'])
+      const answer = await d.ask([`Not all of ${r.name} came back from the cloud:`,
+        { rank: 1, full: r.rest.map(x => `  ${plain(x.what, 200)}: ${plain(x.why, 200)}`).join('\n'), short: `  ${count(r.rest.length, 'part', 'parts')}: ${shortNames(r.rest.map(x => plain(x.what.split('/').at(-1), 200)), 30)}` }, 'Get it now?'], ['Get it', 'Delete it there', 'Leave it there'])
       if (answer === 'Delete it there') { await end(); return `What was left in the cloud of ${r.name} is deleted.` }
       if (answer !== 'Get it') return ''
       await d.notice(`Getting the rest of ${r.name} from the cloud`)
@@ -1075,6 +1084,12 @@ export class Cloud {
     if (there.state !== 'asleep') await boxes.setTimeout(there.sandbox_id, 60).catch(() => {})
   }
 }
+
+/** The first line of a question: what happens, and what Claude there is told first. */
+const head = (verb: string, name: string, where: string, say: string): Part => ({
+  rank: 11, full: `${verb} ${name}${where}? Claude goes on there for up to ${HOURS} hours, also while this computer is off, and starts with: "${plain(say, 200)}"`,
+  short: `${verb} ${name}${where}, for up to ${HOURS} hours? Claude there starts with: "${shortNames([plain(say, 200)], 80)}"`,
+})
 
 const MOVING = 'Another terminal is moving it at this moment. Try again in a minute.'
 

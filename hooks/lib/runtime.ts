@@ -12,6 +12,8 @@ import type { PrInfo } from './github'
 import type { Host } from './host'
 import type { LastCheck, Notes, Row, SessionRow } from './notes'
 import { parseNotes, parseReply, renderBody, SCHEMA, SECTIONS, SYSTEM, transcript } from './notes'
+import type { Question } from './question'
+import { fit, NotAsked } from './question'
 import { isCloneUrl, isSafeBase, isSlug, lastTitle, parseRef, plain, quote, slugify } from './refs'
 import { briefing, Cloner, repoName, repositories } from './clone'
 import type { Code } from './clone'
@@ -875,6 +877,7 @@ export class Runtime {
   }
 
   private explain(error: unknown): string {
+    if (error instanceof NotAsked) return error.message
     if (error instanceof ApiError) {
       if (error.status === 0 || error.status >= 500) return 'Lumid did not answer. Nothing was changed. Your session goes on as usual.'
       if (error.status === 401) return `The Lumid token is not valid any more. ${SIGN_IN}`
@@ -887,8 +890,15 @@ export class Runtime {
     return 'That did not work.'
   }
 
-  private async ask(question: string, options: string[]): Promise<string> {
-    return this.host.ask(question, options).catch(() => '')
+  /** '' when the person chose nothing. Throws when the question could not be shown: that is no answer. */
+  private async ask(question: Question, options: string[]): Promise<string> {
+    const { text, above } = fit(question)
+    for (const part of above) this.host.log(part)
+    return this.host.ask(text, options).catch(error => {
+      const why = error instanceof Error ? error.message : ''
+      if (/dismissed|no answer/.test(why)) return ''
+      throw new NotAsked(plain(why, 300) || 'nothing')
+    })
   }
 
   async command(name: string, args: string): Promise<string> {
@@ -941,7 +951,7 @@ export class Runtime {
       this.host.clock.after(200, () => void this.open(`local-${ref.id}`, ref.text).then(o => {
         if (o.isSaid !== true && (o.status !== 'done' || o.reason !== '')) this.host.log(o.reason)
         return hasRest && o.status === 'done' ? this.cloud?.bringRest(ref.text) : ''
-      }).then(words => { if (words) this.host.log(words) }).catch(() => {}))
+      }).then(words => { if (words) this.host.log(words) }).catch(error => { if (error instanceof NotAsked) this.host.log(error.message) }))
       return `Opening ${ref.id}.`
     }
     const ws = this.space(app)

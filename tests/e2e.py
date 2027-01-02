@@ -629,11 +629,21 @@ def workspace(b_id, machine):
 def cloud_many(proj, other, b_id, machine):
     """A session that started in a folder that is no repository, and works in several."""
     start, work, g = workspace(b_id, machine)
+    # Claude Code shows no question of more than 2,000 characters.
+    l = Term("l", start, "--permission-mode", "auto")
+    l.terminal(), l.say("/lumid:sessions bravo"), l.shows("BRAVO answer"), time.sleep(1)
+    l.say("/lumid:sessions send " + ("run all the tests and fix what fails, " * 6)[:200]), l.shows("Move bravo to the cloud"), l.shows("2. Send it, and run", 5)
+    seen = flat(l)
+    check("a long message in auto mode: the question is shown, short, and the whole of it above", told(l, "Your code, in 2 repositories", seconds=5) and told(l, "CAREFUL: this file looks like holding a secret, and would go too: .env", seconds=5) and all(w in seen for w in ("Your code, in 2 repositories: lib, tool.", "CAREFUL: 1 file looks like holding a secret, and", "listed above")), l.screen())
+    time.sleep(1), l.keys("Escape")
+    check("Esc sends nothing", l.shows("Nothing was sent", 10) and "could not be shown" not in l.screen(), l.screen()[-900:])
+    l.say("/exit"), wait(lambda: not l.alive(), 10)
+
     a = Term("a", start, "--permission-mode", "default")
     a.terminal(), a.say("/lumid:sessions bravo"), a.shows("BRAVO answer"), time.sleep(1)
     a.say("/lumid:sessions send"), a.shows("Move bravo to the cloud"), a.shows("Send it", 5)
     seen = flat(a)
-    want = [r"Your code, in 2 repositories", r"_work/bravo/lib: branch bravo, commit \w{8} with its last 50, and 1 file not in a commit CAREFUL: this file looks.*: \.env", r"_work/bravo/tool: branch bravo, commit \w{8} with its last 50, and 1 file not in",
+    want = [r"Your code, in 2 repositories", r"_work/bravo/lib: branch bravo, commit \w{8} with its last 50, and 1 file not in a commit .{0,20}CAREFUL: this file looks.*: \.env", r"_work/bravo/tool: branch bravo, commit \w{8} with its last 50, and 1 file not in",
             r"From \S*/start: CLAUDE\.md and 1 file of its skills, and nothing else of it", r"1 file of its CLAUDE\.md and skills stays here", r"Only there for builds, so not sent: dep"]
     missing = [w for w in want if not re.search(w, seen)]
     check("it names every repository, with what looks like a secret in each", not missing, f"{missing} {a.screen()}" if missing else "")

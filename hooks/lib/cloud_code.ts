@@ -4,6 +4,8 @@ import { repoName } from './clone'
 import { GitError, readRepo } from './git'
 import type { Host } from './host'
 import { KEY_FILE, KEYS } from './pack'
+import type { Part } from './question'
+import { shortNames } from './question'
 import { isSlug, plain, quote } from './refs'
 import { each, SandboxError } from './sandbox'
 import { assertClean } from './secrets'
@@ -264,19 +266,27 @@ export class Code {
 }
 
 /** What leaves this computer of the code, for the question. */
-export function codeWords(repos: readonly Found[], root: string, f: Folders, workspace: { files: ReadonlyMap<string, string>; kept: number }): string[] {
-  const facts = (r: Found) => `${r.branch === '' ? '' : `branch ${plain(r.branch, 80)}, `}commit ${r.head.slice(0, 8)} with its last 50${r.loose > 0 ? `, and ${count(r.loose, 'file', 'files')} not in a commit` : ''}`
-  const care = (r: Found) => (r.risky.length === 0 ? [] : [`  CAREFUL: ${r.risky.length === 1 ? 'this file looks' : `these ${r.risky.length} files look`} like holding a secret, and would go too: ${r.risky.slice(0, 6).map(x => plain(x, 80)).join(', ')}${r.risky.length > 6 ? ', ...' : ''}`])
+export function codeWords(repos: readonly Found[], root: string, f: Folders, workspace: { files: ReadonlyMap<string, string>; kept: number }): Part[] {
+  const loose = (n: number) => (n > 0 ? `, and ${count(n, 'file', 'files')} not in a commit` : '')
+  const facts = (r: Found) => `${r.branch === '' ? '' : `branch ${plain(r.branch, 80)}, `}commit ${r.head.slice(0, 8)} with its last 50${loose(r.loose)}`
+  const secret = (n: number) => `CAREFUL: ${n === 1 ? 'this file looks' : `these ${n} files look`} like holding a secret, and would go too`
+  const care = (r: Found) => (r.risky.length === 0 ? [] : [`  ${secret(r.risky.length)}: ${r.risky.slice(0, 200).map(x => plain(x, 300)).join(', ')}${r.risky.length > 200 ? ', ...' : ''}`])
   const [one] = repos
   const skills = [...workspace.files.keys()].filter(n => n !== 'CLAUDE.md').length
+  const sum = (of: (r: Found) => number) => repos.reduce((n, r) => n + of(r), 0)
+  const risky = sum(r => r.risky.length)
+  const short = `${loose(sum(r => r.loose))}. Files that git ignores stay here.${risky === 0 ? '' : ` CAREFUL: ${risky === 1 ? '1 file looks' : `${risky} files look`} like holding a secret, and would go too.`}`
   return [
     ...(one === undefined ? [`  No code: ${plain(root, 200)} is not in a git repository, and this session has no work folder of its own.`]
-      : repos.length === 1 ? [`  Your code: ${one.top === root ? '' : `${plain(one.top, 200)}, `}${facts(one)}. Files that git ignores stay here.`, ...care(one)]
-      : [`  Your code, in ${repos.length} repositories. Files that git ignores stay here.`, ...repos.flatMap(r => [`  - ${plain(r.top, 200)}: ${facts(r)}`, ...care(r)])]),
-    ...(workspace.files.size > 0 ? [`  From ${plain(root, 200)}: ${[...(workspace.files.has('CLAUDE.md') ? ['CLAUDE.md'] : []), ...(skills > 0 ? [`${count(skills, 'file', 'files')} of its skills`] : [])].join(' and ')}, and nothing else of it.`] : []),
-    ...(workspace.kept > 0 ? [`  ${count(workspace.kept, 'file', 'files')} of its CLAUDE.md and skills ${workspace.kept === 1 ? 'stays' : 'stay'} here, as too big or looking like holding a key.`] : []),
-    ...(f.spare.length > 0 ? [`  Only there for builds, so not sent: ${f.spare.map(nameOf).map(n => plain(n, 60)).join(', ')}.`] : []),
-    ...(f.missing.length > 0 ? [`  CAREFUL: not on this computer any more, so not sent: ${f.missing.map(d => plain(d, 200)).join(', ')}.`] : []),
+      : repos.length === 1 ? [{ rank: 1, full: [`  Your code: ${one.top === root ? '' : `${plain(one.top, 200)}, `}${facts(one)}. Files that git ignores stay here.`, ...care(one)].join('\n'),
+        short: `  Your code: ${shortNames([plain(nameOf(one.top), 200)], 60)}, with its last 50 commits${short}` }]
+      : [{ rank: 1, full: [`  Your code, in ${repos.length} repositories. Files that git ignores stay here.`, ...repos.flatMap(r => [`  - ${plain(r.top, 1_000)}: ${facts(r)}`, ...care(r)])].join('\n'),
+        short: `  Your code, in ${repos.length} repositories: ${shortNames(repos.map(r => plain(nameOf(r.top), 200)), 24)}. The last 50 commits of each${short}` }]),
+    ...(workspace.files.size > 0 ? [{ rank: 3, full: `  From ${plain(root, 200)}: ${[...(workspace.files.has('CLAUDE.md') ? ['CLAUDE.md'] : []), ...(skills > 0 ? [`${count(skills, 'file', 'files')} of its skills`] : [])].join(' and ')}, and nothing else of it.`,
+      short: `  Of the start folder: ${count(workspace.files.size, 'file', 'files')}, its CLAUDE.md and skills.` }] : []),
+    ...(workspace.kept > 0 ? [{ rank: 3, full: `  ${count(workspace.kept, 'file', 'files')} of its CLAUDE.md and skills ${workspace.kept === 1 ? 'stays' : 'stay'} here, as too big or looking like holding a key.`, short: `  ${count(workspace.kept, 'more file', 'more files')} of it ${workspace.kept === 1 ? 'stays' : 'stay'} here.` }] : []),
+    ...(f.spare.length > 0 ? [{ rank: 2, full: `  Only there for builds, so not sent: ${f.spare.map(nameOf).map(n => plain(n, 60)).join(', ')}.`, short: '' }] : []),
+    ...(f.missing.length > 0 ? [{ rank: 2, full: `  CAREFUL: not on this computer any more, so not sent: ${f.missing.map(d => plain(d, 1_000)).join(', ')}.`, short: `  CAREFUL: ${count(f.missing.length, 'folder', 'folders')} of it not on this computer any more, so not sent.` }] : []),
   ]
 }
 
