@@ -50,7 +50,7 @@ To update by hand: `/plugin`, **Marketplaces**, **lumid**, **Update marketplace*
 | Command | What it does |
 |---|---|
 | `/lumid:login` | Signs this computer in, by approving it on lum.id |
-| `/lumid:sessions` | Lists your sessions. Add a number or name to switch to one. If it is open in another terminal, it can be moved here |
+| `/lumid:sessions` | Lists your sessions. Add a number or name to switch to one. If it is open in another terminal, it can be moved here. `asleep` lists those that sleep |
 | `/lumid:results [number or name]` | Shows what a session has achieved: its notes, pull requests and results. Without a name, the session of this terminal. `/lumid:results <app>/<experiment>` shows the numbers of an experiment in any of your apps |
 | `/lumid:sessions send [what to do]` | Lets this session go on in a Lumid sandbox, after asking, so that you can turn your computer off. `/lumid:sessions <name>` brings it back |
 | `/lumid:clone <number or name> [folder]` | Goes on here with a session of another computer, after asking: gets its branch and its notes, in a new conversation |
@@ -105,6 +105,21 @@ could have reached it.
 
 A preview stops after `minutes` (60 if you set none, at most 240), with `/lumid:preview stop`, or with `/lumid:done`. It goes on when you leave Claude Code. If no
 terminal is open when it ends, Studio shows the dead link until you open the session again. Previews cannot use Docker yet.
+
+## Sessions that sleep
+
+A session that nobody used for 14 days goes to sleep. An idle terminal on the computer that has its conversation looks for such sessions once an hour. Claude Code's own
+`/compact` sums the conversation up, in the conversation itself, which uses your Claude plan like any `/compact`, for at most three sessions a day. The summary passes the
+secret filter, is saved in your app as `notes/<session>.summary.md`, and the session is archived. Nothing is deleted.
+
+- **It never sleeps** while it is open in a terminal or in the cloud, has an open pull request or a delivery under way, or when that cannot be found out, for example without `gh`.
+- **Opening it wakes it:** `/lumid:sessions <name>`, its button in Studio, or `claude --resume`. The conversation goes on from the summary. When it is not on this computer, you
+  are asked, and a new one starts from the notes and the summary. Worktrees that are gone are made again from their branches when a clone is here. You and Claude are told what
+  changed: merged and closed pull requests, releases, and new commits.
+- **"needs a summary"** in the list: it could not be summed up, so it stays active. It is tried again once you have used it.
+- **Another number of days:** `ui: {sleep_days: 30}` in the `.xpcloud.yaml` of your Workspace app. `0` is never.
+
+`/lumid:sessions` also names worktrees in `_work/` of the folder you started in that have nothing left to push. They are never removed for you.
 
 ## When you press the button in Studio
 
@@ -179,6 +194,7 @@ for that repository, **and by `/lumid:sessions send`**, which asks every time an
 | The project folder's full path | With the line above, but only while the terminal is tied to a Lumid session | lum.id, kept 150 seconds |
 | Pull request numbers, addresses, state and checks | With the line above, for sessions tied to Lumid | lum.id, kept 30 days |
 | The notes: goal, decisions, done, next, open questions; and the session id, machine, folder, repository addresses without logins, branches and commit ids | Before a compaction, before leaving a session, and at most every 10 minutes when something changed | A branch `cc/<session>` of your own app on xp.io |
+| A summary of the conversation, made by Claude Code's `/compact` | When a session goes to sleep | The same place as the notes |
 | How the last `/lumid:check` ended: commit, branch, time, and each check's name, result and seconds | When a check ends, for sessions tied to Lumid | The same notes |
 | The title you give a new session | `/lumid:new` | Your own app on xp.io |
 | **Your code: every file of the last commit**, and the commands from `.lumid.json` | `/lumid:check` and `/lumid:preview` | Sandboxes at Lumid. The files are gone when a sandbox stops. As for every sandbox, Lumid keeps a record of what ran, with its output, for 30 days unless you changed that; you and Lumid's admins can read it |
@@ -222,7 +238,7 @@ line above the prompt says so. It cannot recognise every secret, for example an 
 ```
 claude plugin validate .
 claude plugin test .
-python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --cloud, --cloud-again, --cloud-trouble, which can run at the same time
+python3 -I tests/e2e.py              # and --later, --login, --move, --move-busy, --folder, --clone, --sleep, --cloud, --cloud-again, --cloud-trouble, which can run at the same time
 ```
 
 The last one runs the real Claude Code in tmux with a throwaway home, config and token, against the small servers in `tests/fake`. It makes no real

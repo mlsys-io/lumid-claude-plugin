@@ -3,8 +3,11 @@
 import type { Taken } from './move'
 import { isCloneUrl, isUuid, parseRef, plain, quote } from './refs'
 
-export type Outcome = { status: 'done' | 'refused' | 'cancelled'; reason: string }
-export type Running = { sessionId: string; kind: string; id: string; name: string; pid: number }
+export type Outcome = { status: 'done' | 'refused' | 'cancelled'; reason: string
+  /** The person was told the reason already. */
+  isSaid?: boolean
+}
+export type Running = { sessionId: string; kind: string; id: string; name: string; pid: number; cwd?: string }
 
 export type Target = { ref: string; app: string; experiment: string; sessionId: string; projectDir: string; cloneUrl: string
   /** The other terminal of this machine that has it open. */

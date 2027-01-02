@@ -24,6 +24,8 @@ export type Host = {
     set(key: string, value: unknown): Promise<void>
     delete(key: string): Promise<void>
     take(key: string, version: number): Promise<boolean>
+    /** Writes it, unless somebody else wrote since. */
+    claim(key: string, value: unknown, version: number): Promise<boolean>
     keys(): Promise<string[]>
   }
   clock: {
@@ -46,6 +48,8 @@ export type Host = {
     load(id: string): Promise<{ id?: string | undefined; skip?: string | undefined }>
     /** Leaves the conversation for a new one, in which Claude is told this with the first prompt. */
     begin(note: string): Promise<{ id?: string | undefined; skip?: string | undefined }>
+    /** Tells Claude this with the next prompt, in the conversation that is open. */
+    note(text: string): Promise<void>
   }
   /** What decides whether Claude Code updates this plugin by itself. */
   updates: {
