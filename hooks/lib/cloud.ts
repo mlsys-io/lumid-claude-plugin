@@ -30,6 +30,7 @@ const MOST_TALK = 500_000_000
 const PIECE = 180_000 // one sandbox_read_file, with room to spare
 const MOST_BACK = 100_000_000
 const FOLDER = '/home/user/.lumid-cloud'
+const READY = '/opt/claude-code' // where the template has some versions of Claude Code
 const RUNNER = `python3 -I ${FOLDER}/cloud_runner.py`
 const DAY = 24 * 3_600_000
 const MOST_THERE = 5
@@ -466,9 +467,14 @@ export class Cloud {
     const { boxes, host } = this.d
     const bin = { id: '', sandbox: '', after: (await host.clock.now()) + SENDING, key, beats: true, conversation: p.conversation, tops: p.repos.map(r => r.top) } satisfies Bin
     await host.store.set(binKey(key), bin)
-    const box = await boxes.create({
-      template: 'common', isDocker: false, size: 'c2m4', seconds: SENDING / 1000, keep: KEPT, key,
+    const make = (template: string, again: string) => boxes.create({
+      template, isDocker: false, size: 'c2m4', seconds: SENDING / 1000, keep: KEPT, key: again,
       metadata: { made_by: 'lumid-plugin', cloud_session: p.binding.experiment, cloud_key: key },
+    })
+    // The first has Claude Code in it. A service that does not have that template says so before it makes anything.
+    const box = await make('claude-code', key).catch(error => {
+      if (error instanceof SandboxError && error.code === 'unknown_template') return make('common', crypto.randomUUID())
+      throw error
     })
     await host.store.set(beatKey(box), await host.clock.now())
     await host.store.set(binKey(box), { ...bin, sandbox: box } satisfies Bin)
@@ -487,7 +493,7 @@ export class Cloud {
     })])
     const list = [...places].map(sure).join(' ')
     await boxes.run(box, `mkdir -p ${list} && chown user: ${list}`, 'root')
-    await this.job(box, version === undefined ? get('latest') : `${get(version)} || ${get('latest')}`, 10, isStopped)
+    await this.job(box, version === undefined ? get('latest') : `if [ -x ${READY}/${version}/claude ]; then mkdir -p ${FOLDER}/claude/bin && ln -sf ${READY}/${version}/claude ${FOLDER}/claude/bin/claude; else ${get(version)} || ${get('latest')}; fi`, 10, isStopped)
   }
 
   private async putRunner(box: string): Promise<void> {

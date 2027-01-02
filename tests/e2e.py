@@ -448,7 +448,7 @@ def move_busy(proj, other, b_id):
 
 
 def npm():
-    (S / "bin/npm").write_text('#!/bin/sh\nmkdir -p "$4/bin" && ln -sf ' + CLAUDE + ' "$4/bin/claude"\n')
+    (S / "bin/npm").write_text(f'#!/bin/sh\necho "$@" >> {S}/npm.log\nmkdir -p "$4/bin" && ln -sf ' + CLAUDE + ' "$4/bin/claude"\n')
     (S / "bin/npm").chmod(0o755)
 
 
@@ -490,6 +490,7 @@ def cloud(proj, b_id):
     check("it goes, and this terminal is empty", a.shows("bravo goes on in the cloud", 60) and "BRAVO" not in a.screen() and not holding(b_id), f"{time.time() - begun:.1f}s" if "goes on in" in a.screen() else a.screen()[-1500:])
     check("nothing in the repository here changed", g("status", "--porcelain") == before)
     k, box = box_of()
+    check("without the template that has Claude Code, it is installed in the usual one", ctl("state")["boxes"][k]["asked"]["template"] == "common" and (S / "npm.log").exists() and len(ctl("state")["boxes"]) == 1)
     top = box / "top"
     check("the code is there as it was here, also what was not committed", (top / "Makefile").read_text() == (proj / "Makefile").read_text() and (top / "untracked.txt").exists() and g("status", "--porcelain", d=top) == before and g("branch", "--show-current", d=top) == "fix/x")
     check("what git ignores is not", not (top / "ignored.txt").exists())
@@ -560,8 +561,11 @@ def cloud_again(proj, b_id):
     a.keys("Down"), time.sleep(1), a.keys("Enter"), a.shows("Nothing was sent", 10)
 
     # Both sides change.
+    version = re.match(r"[\d.]+", sh(CLAUDE, "--version"))[0]
+    (S / f"opt/{version}").mkdir(parents=True), (S / f"opt/{version}/claude").symlink_to(CLAUDE), (S / "npm.log").unlink()
+    ctl("mode", templates=["common", "claude-code"])
     time.sleep(2), send(a, "more of it")
-    a.shows("bravo goes on in the cloud", 60)
+    check("with the template, the version of this computer is there already", a.shows("bravo goes on in the cloud", 60) and ctl("state")["boxes"][box_of()[0]]["asked"]["template"] == "claude-code" and not (S / "npm.log").exists(), a.screen()[-900:])
     check("the end of the work is told here", a.shows("bravo in the cloud has finished what it was told", 90), a.screen()[-900:])
     _, box = box_of()
     (box / "top/Makefile").write_text("test:\n\t@echo cloud again\n"), (box / "top/.mcp.json").write_text("{}")
@@ -570,9 +574,11 @@ def cloud_again(proj, b_id):
     a.say("/lumid:sessions bravo"), a.choose("Bring it back here")
     check("both changed: the cloud's code is on a branch, and nothing here is touched", a.shows("on the branch cloud/bravo", 40) and "home again" in (proj / "Makefile").read_text() and g("rev-parse", "HEAD") == was and "cloud again" in g("show", "cloud/bravo:Makefile"), a.screen()[-1500:])
 
-    # A file that starts programs is never put in place by itself.
+    # A file that starts programs is never put in place by itself. The version here is not in the template.
+    shutil.rmtree(S / f"opt/{version}")
     time.sleep(2), send(a, "third time"), a.shows("bravo goes on in the cloud", 60)
     _, box = box_of()
+    check("a version that the template does not have is installed", (S / "npm.log").exists())
     (box / "top/.mcp.json").write_text("{}")
     a.say("/lumid:sessions bravo"), a.choose("Bring it back here")
     check("a file that can start programs waits on a branch", a.shows("changed .mcp.json, which can start", 40) and not (proj / ".mcp.json").exists() and "cloud/bravo-2" in g("branch"), a.screen()[-1500:])
@@ -872,7 +878,7 @@ def killed(proj, other, b_id, machine):
     wait(lambda: ctl("state")["cloud"] and any(j["command"].endswith(" run") for j in asked()[-3:]), 60), kill(b)
     k, box = box_of()
     b = fresh("b")
-    check("killed right after the start: it gets its 8 hours from the next terminal", bool(wait(lambda: ctl("state")["boxes"][k].get("timeout", 0) > 28000 or ctl("state")["cloud"]["state"] == "idle", 130)), json.dumps(ctl("state")["cloud"]))
+    check("killed right after the start: it gets its 8 hours from the next terminal", bool(wait(lambda: ctl("state")["boxes"][k].get("longest", 0) > 28000, 130)), json.dumps(ctl("state")["cloud"]))
     time.sleep(3), b.say("/lumid:sessions")
     check("the list says that it is there", b.shows(r"bravo .*in the cloud, where it", 15), b.screen()[-900:])
     (box / "start/_work/bravo/tool/there.txt").write_text("there\n"), g("add", ".", d=box / "start/_work/bravo/tool"), g("commit", "-qm", "there", d=box / "start/_work/bravo/tool")

@@ -25,7 +25,7 @@ BARE = ROOT / "git" / "me" / "workspace.git"
 LOCK = threading.Lock()
 TERMINALS, REQUESTS, ANSWERS, WORK, FEEDBACK = {}, {}, {}, {}, []
 BOXES, JOBS = {}, {}
-MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "refuse_start": False, "stall": "", "life": 8 * 3600, "role": "user"}
+MODE = {"exposed": 0, "down": False, "slow": 0.0, "poll": 3, "status": 0, "forget": 0, "asleep_after": 0, "lose_start": False, "refuse_start": False, "templates": ["common"], "stall": "", "life": 8 * 3600, "role": "user"}
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = r"[a-z0-9][a-z0-9_-]{0,62}"
 STATES = {"idle", "busy", "waiting"}
@@ -259,6 +259,8 @@ class Handler(BaseHTTPRequestHandler):
     def sandbox(self, tool, a):
         with LOCK:
             if tool == "sandbox_create":
+                if a["metadata"].get("cloud_session") and a["template"] not in MODE["templates"]:
+                    raise LookupError(f"unknown_template: no template \"{a['template']}\"")
                 known = next((k for k, b in BOXES.items() if b["key"] == a["idempotency_key"]), None)
                 bid = known or f"box{len(BOXES):05}"
                 BOXES.setdefault(bid, {"key": a["idempotency_key"], "state": "running", "metadata": a["metadata"], "asked": a, "commands": [], "pieces": {}, "app": False})
@@ -312,7 +314,7 @@ class Handler(BaseHTTPRequestHandler):
         home = ROOT / "boxes" / bid
         key = lambda p: re.sub(r"[^A-Za-z0-9]", "-", str(p))
         def into(t):
-            t = t.replace("/home/user", str(home))
+            t = t.replace("/home/user", str(home)).replace("/opt/claude-code", str(ROOT / "opt"))
             for here, there in (("proj", "top"), ("start", "start")):
                 t = t.replace(str(ROOT / here), str(home / there)).replace(key(ROOT / here), key(home / there))
             return t
@@ -332,7 +334,7 @@ class Handler(BaseHTTPRequestHandler):
         if box["state"] != "running":
             raise LookupError("sandbox_not_running: it is paused")
         if tool == "sandbox_set_timeout":
-            box["timeout"] = a["timeout_s"]
+            box.update(timeout=a["timeout_s"], longest=max(a["timeout_s"], box.get("longest", 0)))
             return {"state": "running"}
         if tool == "sandbox_write_file":
             if a["path"].split("/")[-2] == "up" and MODE["asleep_after"]:
