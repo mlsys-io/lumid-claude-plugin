@@ -93,7 +93,7 @@ test('a request waits for the turn, shows a notice, and Cancel answers it once m
   const answers = calls.filter(c => c.path.includes('/requests/'))
   expect(answers.length).toBeGreaterThan(1)
   for (const a of answers) expect(a.body).toMatchObject({ status: 'cancelled' })
-  expect(calls.filter(c => c.path.startsWith('/me/refs/resolve'))).toHaveLength(1)
+  expect(calls.filter(c => c.path.startsWith('/me/refs/resolve?ref=experiment'))).toHaveLength(1)
   expect(w.loads).toHaveLength(0)
   expect(await ui.find({ key: 'cancel' })).toBeUndefined()
 })

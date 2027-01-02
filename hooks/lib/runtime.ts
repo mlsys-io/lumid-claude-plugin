@@ -1,6 +1,10 @@
+import type { ToolInfo } from 'claude-code'
+
 import type { Binding, View } from '../../types'
 import { Api, ApiError, nextDelay, weight } from './api'
 import type { Heartbeat, Terminal, Work } from './api'
+import { Auto, decide } from './auto'
+import type { Base } from './auto'
 import type { Repo } from './git'
 import { GitError, readRepo, Workspace } from './git'
 import { GitHub, githubRepo } from './github'
@@ -20,8 +24,11 @@ import { assertClean, clean, MASK, SecretError } from './secrets'
 import { Giver, take } from './move'
 import type { Outcome, Running } from './swap'
 import { Swapper } from './swap'
+import { finished, finishedLine, news, remakeFolder, Sleeper, wake } from './sleep'
+import { isAsleep, summaryBody, summaryPath } from './summary'
 import { Login } from './login'
 import { Updates } from './update'
+import { Talk, TOOLS } from './talk'
 
 const SAVE_EVERY = 10 * 60_000
 const HOUSEKEEPING = 15_000
@@ -32,7 +39,18 @@ const SIGN_IN = 'Type /lumid:login to sign in.'
 export type Settings = { token: string; app: string; lumidUrl: string; xpUrl: string }
 
 type Snapshot = { sessionId: string; binding: Binding; rows: readonly Row[]; root: string; repos: readonly Repo[]; prs: readonly PrInfo[]; at: string }
+/** What /lumid:clone is to do, once the person agreed. */
+type Ready = { cloner: Cloner; code: Code | null; notes: Notes; summary: string; binding: Binding }
+const NOTHING = 'Nothing was done.'
 type Pending = { sessionId: string; root: string; binding: Binding }
+
+/** A name that no session has: not in the app, and not as a branch. */
+function freeName(wanted: string, files: readonly string[], heads: ReadonlyMap<string, string>): string {
+  const isTaken = (id: string) => files.includes(`${id}.yaml`) || heads.has(`cc/${id}`)
+  let id = wanted
+  for (let i = 2; isTaken(id); i++) id = `${wanted}-${i}`
+  return id
+}
 
 /** Lumid keeps 200 characters. Half a command is worse than none, so a longer one is only shown in the terminal. */
 export function shorten(reason: string): string {
@@ -57,6 +75,12 @@ export class Runtime {
   private giver: Giver
   runs: Runs | null = null
   private cloud: Cloud | null = null
+  private auto: Auto
+  private talk: Talk
+  private naming: Promise<void> = Promise.resolve()
+  private sleeper: Sleeper | null = null
+  /** This conversation's session may be asleep, and that was not looked up yet. */
+  private isWakeDue = false
 
   private failures = 0
   /** Why Lumid turned the token down, in words for the person; '' while it is accepted. */
@@ -88,6 +112,23 @@ export class Runtime {
 
   constructor(readonly host: Host, readonly settings: Settings, private readonly show: (view: View) => Promise<void>) {
     this.updates = new Updates(host)
+    this.auto = new Auto({
+      host,
+      here: () => ({ sessionId: this.sessionId, folder: this.root, isBound: this.binding !== null, isReady: this.sessionId !== '' && this.talk.map !== null }),
+      base: () => this.base(),
+      create: (base, title, area) => this.publishSession(base, title, area, true),
+      take: (id, binding) => this.takeOn(id, binding),
+      undo: (id, binding) => this.undo(id, binding),
+      draw: () => this.draw(),
+    })
+    this.talk = new Talk({
+      host, app: settings.app, auto: this.auto,
+      api: () => this.need(),
+      base: () => this.base(),
+      here: () => ({ sessionId: this.sessionId, root: this.root, binding: this.binding }),
+      watch: dir => this.addFolder(dir),
+      changed: () => { this.prsDue = 0 }, // one time stands for pull requests and repositories, so both are read again
+    })
     this.login = new Login(host, settings.lumidUrl, settings.xpUrl)
     this.swapper = new Swapper({
       resolve: ref => this.need().call('GET', `/me/refs/resolve?ref=${encodeURIComponent(ref)}`, undefined, 5_000),
@@ -167,6 +208,12 @@ export class Runtime {
     return null
   }
 
+  /** What the first prompt needs, from this computer only. */
+  async prepare(): Promise<void> {
+    if (this.problem !== null) return
+    await this.talk.begin(await this.host.session.id(), await this.host.session.root())
+  }
+
   async start(terminalId: string): Promise<void> {
     const { host } = this
     this.terminalId = terminalId
@@ -203,6 +250,27 @@ export class Runtime {
         if ((this.runs?.previewAt ?? 0) > this.prsAsOf) this.prsDue = 0 // one time stands for both, so both are read again
         return this.draw()
       },
+    })
+    this.sleeper = new Sleeper({
+      host, machine: () => this.machine,
+      app: () => this.appBinding(),
+      space: async () => {
+        const b = await this.appBinding()
+        return this.newSpace(b, `${this.terminalId.slice(0, 8)}-s`)
+      },
+      running: () => this.running(),
+      away: async id => {
+        if (this.cloud === null || (await this.cloud.sent(id)) !== null) return true
+        return (await this.cloud.status())?.claude_session_id === id
+      },
+      terminals: async () => {
+        const { terminals } = (await this.need().call('GET', '/me/terminals')) as { terminals?: Terminal[] }
+        if (!Array.isArray(terminals)) throw new ApiError(0)
+        return terminals
+      },
+      work: async app => ((await this.need().call('GET', `/me/apps/${app}/work`, undefined, 10_000)) as { work?: Record<string, Work> }).work ?? {},
+      file: row => this.fileOf(row),
+      isFree: async () => this.failures === 0 && !this.swapper.isPending && this.cloning === null && this.cloud?.isSending !== true && await this.readState() === 'idle',
     })
     this.lastSummary = await host.clock.now()
     await this.adopt()
@@ -262,9 +330,16 @@ export class Runtime {
     this.prsDue = 0
     this.isPrsTried = false
     this.binding = ((await this.host.store.get(`bind:${id}`)) as Binding | undefined) ?? null
+    await this.auto.begin(id).catch(() => {})
+    await this.talk.begin(id, this.root).catch(() => {})
     if (this.runs !== null) { this.runs.previewAt = 0; await this.runs.load().catch(() => {}) }
     await this.draw()
-    if (this.binding !== null) { void this.save(false); void this.nameIt().catch(() => {}) }
+    this.isWakeDue = this.binding !== null
+    if (this.binding !== null) {
+      void this.wakeUp() // before the save, which writes that it is used now
+      void this.save(false)
+      void this.nameIt().catch(() => {})
+    }
     const sent = await this.cloud?.sent(id).catch(() => null)
     if (sent) this.host.log(`${sent.name} is in the cloud. This is how it was before, and what you say here does not reach it. To bring it back: /clear, then /lumid:sessions ${sent.name}`)
   }
@@ -325,6 +400,25 @@ export class Runtime {
   }
 
   // ---- what happens in the session. These run inside hooks, so they only remember and return.
+
+  /** A prompt went in; its text, when the person typed it and it is no command. */
+  heard(text: string): void {
+    if (this.api === null && this.problem !== null) return
+    this.talk.spoken()
+    if (text !== '' && !/^[/!]/.test(text)) this.auto.hear(text)
+  }
+
+  get section(): string { return this.talk.section }
+  get tools(): readonly ToolInfo[] { return this.talk.hasTools ? TOOLS : [] }
+  press(key: string): Promise<void> { return this.auto.press(key).catch(() => {}) }
+
+  async findRepos(input: Record<string, unknown>): Promise<string> {
+    return this.talk.repos(input).catch(error => this.explain(error))
+  }
+
+  async workOn(input: Record<string, unknown>): Promise<{ isOk: boolean; text: string }> {
+    try { return { isOk: true, text: await this.talk.workOn(input) } } catch (error) { return { isOk: false, text: this.explain(error) } }
+  }
 
   turnEnded(): void {
     if (this.api === null) return
@@ -432,11 +526,15 @@ export class Runtime {
   private work(): Work | null {
     const previewAt = this.runs?.previewAt ?? 0
     // The report replaces the one before, so it waits until the pull requests were looked for too.
-    if (this.binding === null || (this.prsAsOf === 0 && (previewAt === 0 || !this.isPrsTried))) return null
+    const { workAt } = this.talk
+    if (this.binding === null || (this.prsAsOf === 0 && ((previewAt === 0 && workAt === 0) || !this.isPrsTried))) return null
+    if (this.prs.length === 0 && this.auto.isFresh(this.binding)) return null // it may be undone yet, and then nothing of it should stay
+    const repos = this.talk.ids(this.repos)
     return {
       prs: this.prs.map(({ repo, number, state, checks, url }) => ({ repo, number, state, checks, url })),
       preview_url: this.runs?.preview?.url ?? null,
-      as_of: new Date(Math.max(this.prsAsOf, previewAt)).toISOString(),
+      as_of: new Date(Math.max(this.prsAsOf, previewAt, workAt)).toISOString(),
+      ...(repos.length > 0 ? { repos } : {}),
     }
   }
 
@@ -450,7 +548,7 @@ export class Runtime {
     if (known !== undefined) { void this.answer(id, known); return }
     this.requests.set(id, null)
     for (const old of this.requests.keys()) if (this.requests.size > 50) this.requests.delete(old)
-    void this.swapper.open(id, ref).then(outcome => {
+    void this.open(id, ref).then(outcome => {
       this.requests.set(id, outcome)
       if (outcome.status === 'refused') this.host.log(`Lumid asked to open another session here. ${outcome.reason}`)
       return this.answer(id, outcome)
@@ -474,7 +572,7 @@ export class Runtime {
       if (r === null || r.exitCode !== 0) continue
       const list: unknown = JSON.parse(r.stdout)
       if (!Array.isArray(list)) break
-      return list.map(x => ({ sessionId: String(x.sessionId ?? ''), kind: String(x.kind ?? ''), id: String(x.id ?? ''), name: String(x.name ?? ''), pid: Number(x.pid ?? 0) }))
+      return list.map(x => ({ sessionId: String(x.sessionId ?? ''), kind: String(x.kind ?? ''), id: String(x.id ?? ''), name: String(x.name ?? ''), pid: Number(x.pid ?? 0), cwd: String(x.cwd ?? '') }))
     }
     throw new Error('cannot list the open sessions')
   }
@@ -487,6 +585,7 @@ export class Runtime {
     try {
       const now = await this.host.clock.now()
       const id = this.sessionId
+      if (this.failures === 0) { this.talk.look(now); this.auto.again(now) }
       if (this.name === '') this.name = (await this.running().catch(() => [])).find(r => r.sessionId === id)?.name ?? ''
       if (this.binding !== null && now >= this.prsDue) {
         const found = new Map<string, Repo>()
@@ -504,20 +603,90 @@ export class Runtime {
       }
       await this.runs?.look().catch(() => {})
       await this.cloud?.look().catch(() => {})
+      if (this.isWakeDue && this.failures === 0) void this.wakeUp()
+      void this.sleeper?.look()
       await this.draw()
       if (this.isDirty && this.binding !== null && now - this.lastSummary >= SAVE_EVERY && this.failures === 0) await this.save(true)
     } catch { /* the next round tries again */ } finally { this.isKeeping = false }
   }
 
+  // ---- sleep
+
+  /** A session that is open is not asleep, however it was opened. Claude then hears what changed meanwhile. Never throws; tried again later. */
+  private wakeUp(): Promise<void> {
+    const { binding, sessionId } = this
+    this.isWakeDue = false
+    if (binding === null) return Promise.resolve()
+    const isHere = () => sessionId === this.sessionId
+    this.saving = this.saving.then(async () => {
+      if (!isHere()) return
+      if (await this.sleeper?.isBusy(binding.app, binding.experiment)) { this.isWakeDue = true; return } // it is being put to sleep, and will be seen open
+      const asleep = await wake(this.space(binding), binding.experiment)
+      if (asleep === null) return
+      // Not waited for by the next save: it asks GitHub and may make worktrees.
+      void news(this.host, binding.experiment, asleep, this.root).then(async said => {
+        if (!isHere()) return
+        await this.host.session.note(said.claude)
+        this.host.log(said.person)
+      }).catch(error => { this.host.log(`what changed is not known: ${error instanceof Error ? error.message : 'unknown'}`, 'debug') })
+    }).catch(() => { if (isHere()) this.isWakeDue = true })
+    return this.saving
+  }
+
+  /** Opens a session in this terminal. One that is asleep and cannot be opened as it was goes on from its summary. */
+  private async open(key: string, refText: unknown): Promise<Outcome> {
+    const ref = parseRef(refText)
+    const refused = (reason: string): Outcome => ({ status: 'refused', reason })
+    if (ref?.kind === 'experiment' && ref.app === this.settings.app) {
+      if (await this.sleeper?.isBusy(ref.app, ref.id)) return refused('It is being put to sleep at this moment. Try again in a minute.')
+      const notes = await this.sleeping(ref.id).catch(() => null)
+      const first = notes?.claude_sessions[0]
+      if (notes !== null && ref.id !== this.binding?.experiment) {
+        const held = await this.heldHere(notes)
+        // The newest conversation, or this computer's own one when the newest is elsewhere.
+        let isHere = held !== undefined && (held.id === first?.id || first?.machine !== this.machine)
+        if (isHere && held !== undefined && !(await this.host.fs.exists(held.project_dir))) {
+          try { isHere = await remakeFolder(this.host, notes, held.project_dir, await this.host.session.root()) } catch (error) {
+            return refused(`Its folder ${plain(held.project_dir, 200)} is gone and could not be made again. ${this.explain(error)}`)
+          }
+        }
+        if (!isHere) return this.goOnFromSummary(ref.id)
+      }
+    }
+    return this.swapper.open(key, refText)
+  }
+
+  private async goOnFromSummary(id: string): Promise<Outcome> {
+    const { host } = this
+    const until = (await host.clock.now()) + 10 * 60_000
+    while (await this.readState() !== 'idle') {
+      if ((await host.clock.now()) > until) return { status: 'refused', reason: 'This terminal stayed busy for 10 minutes. Press the button again.' }
+      await host.clock.sleep(500)
+    }
+    const ready = await this.prepareClone(id, '').catch(error => this.explain(error))
+    if (typeof ready === 'string') return { status: ready === NOTHING ? 'cancelled' : 'refused', reason: ready }
+    const outcome = await this.goOn(ready)
+    if (outcome.status === 'done') host.log(outcome.reason)
+    return outcome
+  }
+
+  /** The notes of a session that is asleep; null for any other. */
+  private async sleeping(id: string): Promise<Notes | null> {
+    const ws = this.space(await this.appBinding())
+    const main = (await ws.fetch(5_000)).get('main')
+    return main !== undefined && isAsleep((await ws.specs(main)).get(id)) ? this.savedNotes(id) : null
+  }
+
   // ---- notes
 
+  private newSpace(b: Binding, me: string): Workspace {
+    if (!isSlug(b.app) || !isCloneUrl(b.cloneUrl, this.settings.xpUrl, b.app) || !this.home.startsWith('/')) throw new GitError('the app address is not valid')
+    return new Workspace(this.host, `${this.home}/.lumid/workspaces/${b.app}`, b.cloneUrl, this.settings.xpUrl, this.settings.token, me)
+  }
+
   private space(b: Binding): Workspace {
-    let ws = this.spaces.get(b.app)
-    if (!ws) {
-      if (!isSlug(b.app) || !isCloneUrl(b.cloneUrl, this.settings.xpUrl, b.app) || !this.home.startsWith('/')) throw new GitError('the app address is not valid')
-      ws = new Workspace(this.host, `${this.home}/.lumid/workspaces/${b.app}`, b.cloneUrl, this.settings.xpUrl, this.settings.token, this.terminalId.slice(0, 8))
-      this.spaces.set(b.app, ws)
-    }
+    const ws = this.spaces.get(b.app) ?? this.newSpace(b, this.terminalId.slice(0, 8))
+    this.spaces.set(b.app, ws)
     return ws
   }
 
@@ -638,7 +807,7 @@ export class Runtime {
       if (this.saveProblem !== '') parts.push(this.saveProblem)
     }
     parts.push(...(this.runs?.words ?? []))
-    const view: View = { line: parts.length > 0 ? `Lumid: ${parts.join(' · ')}` : '', needsYou: this.binding !== null && this.state === 'waiting', pending: this.pending }
+    const view: View = { line: parts.length > 0 ? `Lumid: ${parts.join(' · ')}` : '', needsYou: this.binding !== null && this.state === 'waiting', pending: this.pending, choice: this.auto.choice }
     const text = JSON.stringify(view)
     if (text === this.shown) return
     this.shown = text
@@ -693,18 +862,24 @@ export class Runtime {
   }
 
   private async sessions(pick: string): Promise<string> {
+    const auto = /^auto\s+(on|off)$/.exec(pick)
+    if (auto) {
+      const folder = await this.host.session.root()
+      await this.auto.allow(folder, auto[1] === 'on')
+      return auto[1] === 'off' ? `Lumid makes no session by itself in ${folder}.` : `Lumid now makes a session by itself when you ask for work in ${folder}.${this.talk.map === null ? ' It needs the file repos.yaml in your app for that, and there is none yet.' : ''}`
+    }
     const send = /^send(?:\s+([\s\S]+))?$/.exec(pick)
     if (this.cloud?.isSending) return 'A session is being sent to the cloud. Wait until it arrived, or press 0 to cancel.'
     if (send && this.cloud !== null) return this.cloud.send((send[1] ?? '').trim())
     const app = await this.appBinding()
-    if (pick !== '') {
+    if (pick !== '' && pick !== 'asleep') {
       const id = /^\d+$/.test(pick) ? this.listed[Number(pick) - 1] : pick
       if (id === undefined) return 'There is no session with that number. Run /lumid:sessions to see the list.'
       const ref = parseRef(`experiment:${app.app}/${id}`)
       if (ref === null) return 'That is not a session name.'
       // This command must end before Claude Code can open another session.
-      this.host.clock.after(200, () => void this.swapper.open(`local-${ref.id}`, ref.text).then(o => {
-        if (o.status !== 'done' || o.reason !== '') this.host.log(o.reason)
+      this.host.clock.after(200, () => void this.open(`local-${ref.id}`, ref.text).then(o => {
+        if (o.status !== 'done' || (o.reason !== '' && !o.isSaid)) this.host.log(o.reason)
       }))
       return `Opening ${ref.id}.`
     }
@@ -716,9 +891,23 @@ export class Runtime {
       const source = await ws.read(sha, `notes/${b.slice(3)}.md`).catch(() => null)
       try { return source === null ? null : parseNotes(source) } catch { return null }
     }))
-    const rows = all.filter(n => n !== null).sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1)).slice(0, 30)
-    this.listed = rows.map(n => n.experiment)
-    if (rows.length === 0) return 'No sessions yet. Create one with /lumid:new <title>.'
+    const specs = await ws.specs(heads.get('main') ?? '')
+    const isOver = (n: Notes) => ['concluded', 'archived'].includes(specs.get(n.experiment)?.status ?? '')
+    const every = all.filter(n => n !== null).sort((a, b) => Number(isOver(a)) - Number(isOver(b)) || (a.updated_at < b.updated_at ? 1 : -1))
+    const asleep = every.filter(n => isAsleep(specs.get(n.experiment)))
+    const isAll = pick === 'asleep'
+    const rows = isAll ? [] : every.filter(n => !asleep.includes(n)).slice(0, 30)
+    const resting = asleep.slice(0, isAll ? 100 : 5)
+    this.listed = [...rows, ...resting].map(n => n.experiment)
+    if (isAll && asleep.length === 0) return 'No session is asleep.'
+    if (this.listed.length === 0) return 'No sessions yet. Create one with /lumid:new <title>.'
+    const unsummed = new Set<string>()
+    for (const n of rows) if (!isOver(n) && await this.sleeper?.needsSummary(app.app, n).catch(() => false)) unsummed.add(n.experiment)
+    const used = await this.running().then(l => l.map(r => r.cwd ?? ''), () => null)
+    const going = new Set(every.filter(n => !isOver(n)).flatMap(n => [n.experiment, ...n.repos.map(r => r.branch)]))
+    // When it is not known where Claude Code is open, no folder is called finished.
+    const over = isAll || used === null ? [] : await finished(this.host, await this.host.session.root(), going, used).catch(() => [])
+    const lines = (list: Notes[], from: number) => list.map((n, i) => `${from + i + 1}. ${n.experiment}  last used ${plain(n.claude_sessions[0]?.last_used ?? n.updated_at, 10)}`)
     return [
       ...rows.map((n, i) => {
         const last = n.claude_sessions[0]
@@ -727,8 +916,11 @@ export class Runtime {
           : this.binding?.experiment === n.experiment ? 'open here'
           : terminal ? `open in ${plain(terminal.name, 60)} on ${plain(terminal.machine, 60)}`
           : last ? `${plain(last.machine, 60)}:${plain(last.project_dir, 120)}` : 'not started'
-        return `${i + 1}. ${n.experiment}  ${plain(n.updated_at, 16).replace('T', ' ')}  ${where}`
+        return `${i + 1}. ${n.experiment}  ${plain(n.updated_at, 16).replace('T', ' ')}  ${where}${isOver(n) ? ', finished' : ''}${unsummed.has(n.experiment) ? ', needs a summary' : ''}`
       }),
+      ...(resting.length > 0 ? ['Asleep (opening one wakes it):', ...lines(resting, rows.length)] : []),
+      ...(asleep.length > resting.length ? [`and ${asleep.length - resting.length} more${isAll ? '' : ': /lumid:sessions asleep'}`] : []),
+      ...(over.length > 0 ? [finishedLine(over)] : []),
       'Switch with /lumid:sessions <number or name>. See what one achieved with /lumid:results <number or name>. Let this one go on in the cloud with /lumid:sessions send.',
       ...(rows.some(n => n.claude_sessions.length > 0 && !n.claude_sessions.some(c => c.machine === this.machine)) ? ['One from another computer goes on here with /lumid:clone <number or name>.'] : []),
     ].join('\n')
@@ -780,31 +972,59 @@ export class Runtime {
     return null
   }
 
+  /** What was kept of the conversation when the session went to sleep; '' when it never did. */
+  private async savedSummary(id: string): Promise<string> {
+    const ws = this.space(await this.appBinding())
+    const heads = await ws.heads()
+    for (const branch of [`cc/${id}`, 'main']) {
+      const sha = heads.get(branch)
+      const source = sha === undefined ? null : await ws.read(sha, summaryPath(id)).catch(() => null)
+      if (source !== null) return summaryBody(source)
+    }
+    return ''
+  }
+
   /** The newest conversation of a session that was held on this machine and is still saved here. */
   private async heldHere(notes: Notes): Promise<SessionRow | undefined> {
-    const projects = (await this.host.session.transcriptPath()).replace(/\/[^/]+\/[^/]+$/, '')
-    for (const row of notes.claude_sessions) {
-      if (row.machine === this.machine && await this.host.fs.exists(`${projects}/${projectKey(row.project_dir)}/${row.id}.jsonl`)) return row
-    }
+    for (const row of notes.claude_sessions) if (row.machine === this.machine && await this.fileOf(row) !== '') return row
     return undefined
+  }
+
+  /** Where Claude Code keeps a conversation of this machine; '' when it is not there. */
+  private async fileOf(row: SessionRow): Promise<string> {
+    const projects = (await this.host.session.transcriptPath()).replace(/\/[^/]+\/[^/]+$/, '')
+    const file = `${projects}/${projectKey(row.project_dir)}/${row.id}.jsonl`
+    return await this.host.fs.exists(file) ? file : ''
   }
 
   /** `/lumid:clone <session> [folder]`: goes on here with a session of another computer, in a new conversation. */
   private async clone(args: string): Promise<string> {
-    const { host } = this
     const [, pick = '', named = ''] = /^(\S+)(?:\s+(.+))?$/.exec(args) ?? []
     if (pick === '') return 'Name the session: /lumid:clone <number or name> [folder]. /lumid:sessions lists them.'
-    if (this.cloning !== null) return `Still getting ${this.cloning}. Press 0 in an empty prompt to cancel.`
     const id = /^\d+$/.test(pick) ? this.listed[Number(pick) - 1] : pick
     if (id === undefined) return 'There is no session with that number. Run /lumid:sessions to see the list.'
     if (!isSlug(id)) return 'That is not a session name.'
+    const ready = await this.prepareClone(id, named)
+    if (typeof ready === 'string') return ready
+    // This command must end before the conversation can be left.
+    this.host.clock.after(200, () => void this.goOn(ready).then(o => this.host.log(o.reason)))
+    return `Getting ${id}.`
+  }
+
+  /** Looks, and asks. Answers what to do, or why nothing is done. */
+  private async prepareClone(id: string, named: string): Promise<Ready | string> {
+    const { host } = this
+    if (this.cloning !== null) return `Still getting ${this.cloning}. Press 0 in an empty prompt to cancel.`
     const app = await this.appBinding()
     const notes = await this.savedNotes(id)
     if (notes === null) return `There is no session "${id}" with saved notes. /lumid:sessions lists them.`
     if (this.binding?.experiment === id) return 'It is open here already.'
-    if (await this.heldHere(notes) !== undefined) return `Its conversation is on this computer. Open it with /lumid:sessions ${id}`
     const last = notes.claude_sessions[0]
-    const there = plain(last?.machine, 60) || 'another computer'
+    const isLost = last?.machine === this.machine && await this.fileOf(last) === ''
+    const held = await this.heldHere(notes)
+    if (held !== undefined && !isLost && await host.fs.exists(held.project_dir)) return `Its conversation is on this computer. Open it with /lumid:sessions ${id}`
+    const there = isLost ? 'this computer' : plain(last?.machine, 60) || 'another computer'
+    const summary = await this.savedSummary(id)
     const cloud = await this.cloud?.status().catch(() => null) ?? null
     if (cloud !== null && notes.claude_sessions.some(c => c.id === cloud.claude_session_id)) return `It is in the cloud. Bring it back on ${plain(cloud.machine, 60) || there} first: /lumid:sessions ${id}`
     const terminals = await this.need().call('GET', '/me/terminals').then(v => (v as { terminals?: Terminal[] }).terminals ?? [], () => [] as Terminal[])
@@ -818,7 +1038,7 @@ export class Runtime {
     if (repos.length > 1) {
       const names = repos.slice(0, 3).map(r => `${repoName(r.remote)}, branch ${r.branch}`)
       row = repos[names.indexOf(await this.ask(`${id} worked in more than one repository. Which one do you want here?`, [...names, 'Cancel']))]
-      if (row === undefined) return 'Nothing was done.'
+      if (row === undefined) return NOTHING
     }
     const cloner = new Cloner(host)
     const code = row === undefined ? null : await cloner.look(row, id, root, wanted)
@@ -829,20 +1049,20 @@ export class Runtime {
     const answer = await this.ask([
       `Go on with ${id} on this computer? It was last used on ${there}${last ? `, ${plain(last.last_used, 16).replace('T', ' ')} UTC` : ''}.`,
       what,
-      `Claude starts a new conversation and gets the saved notes. The conversation itself stays on ${there}, because it was never sent to Lumid.`,
+      `Claude starts a new conversation and gets the saved notes${summary === '' ? '' : ' and the summary of the last conversation'}. ${held !== undefined || isLost ? 'That conversation cannot be opened here any more.' : `The conversation itself stays on ${there}, because it was never sent to Lumid.`}`,
       ...(code === null ? [] : [code.tip !== '' && code.tip === code.row.head ? `The last commit saved with the notes is there. Changes on ${there} that were not committed are not.` : `Commits on ${there} that were not pushed, and changes that were not committed, do not come along.`]),
       ...(open === undefined ? [] : [`It is open on ${plain(open.machine, 60) || there} now. What happens there from now on does not come here by itself.`]),
       ...(this.binding === null ? [] : [`${this.binding.experiment}, which is open here, is saved first.`]),
     ].join('\n'), [YES, 'Cancel'])
-    if (answer !== YES) return 'Nothing was done.'
+    if (answer !== YES) return NOTHING
     this.cloning = id
     this.isCloneStopped = false
-    // This command must end before the conversation can be left.
-    host.clock.after(200, () => void this.goOn(cloner, code, notes, { ref: `experiment:${app.app}/${id}`, app: app.app, experiment: id, workflow: notes.workflow, cloneUrl: app.cloneUrl }))
-    return `Getting ${id}.`
+    return { cloner, code, notes, summary, binding: { ref: `experiment:${app.app}/${id}`, app: app.app, experiment: id, workflow: notes.workflow, cloneUrl: app.cloneUrl } }
   }
 
-  private async goOn(cloner: Cloner, code: Code | null, notes: Notes, binding: Binding): Promise<void> {
+  /** Its `reason` is to be told to the person in every case. */
+  private async goOn({ cloner, code, notes, summary, binding }: Ready): Promise<Outcome> {
+    const not = (reason: string, status: Outcome['status'] = 'refused'): Outcome => ({ status, reason })
     const { host } = this
     const { experiment } = binding
     const isStopped = () => this.isCloneStopped
@@ -854,25 +1074,105 @@ export class Runtime {
       isCoded = code !== null && !code.isThere
       const dir = code?.dir ?? this.root
       const again = isCoded ? ` The code is in ${dir}. To go on there: /lumid:clone ${experiment}` : ''
-      if (isStopped() || !(await this.leave(await host.session.id(), isStopped))) { host.log(`Cancelled.${again}`); return }
+      if (isStopped() || !(await this.leave(await host.session.id(), isStopped))) return not(`Cancelled.${again}`, 'cancelled')
       if ((await host.session.root()) !== dir) {
         await host.slash('cd', dir) // Claude Code asks the person about a folder it has not worked in
-        if ((await host.session.root()) !== dir) { host.log(`You stayed in this folder.${again} Your conversation from before is saved: /resume brings it back.`); return }
+        if ((await host.session.root()) !== dir) return not(`You stayed in this folder.${again} Your conversation from before is saved: /resume brings it back.`)
       }
       const where = code === null || got === null ? '' : `The code is in ${dir}, on the branch ${code.row.branch} at commit ${got.head.slice(0, 8)}. ${got.words}`
-      const begun = await host.session.begin(briefing(notes, where))
-      if (begun.id === undefined) { host.log(`Claude Code did not start the conversation.${again}`); return }
+      const begun = await host.session.begin(briefing(notes, where, summary))
+      if (begun.id === undefined) return not(`Claude Code did not start the conversation.${again}`)
       await this.bind(begun.id, binding)
       this.sessionId = '' // the heartbeat may have been here first, before it was tied
       await this.adopt()
-      host.log(`${experiment} goes on here${code === null ? '' : `, in ${dir}`}. Claude gets the notes with your first message.${got?.words ? ` CAREFUL: ${got.words}` : ''}`)
+      return { status: 'done', reason: `${experiment} goes on here${code === null ? '' : `, in ${dir}`}. Claude gets the notes${summary === '' ? '' : ' and the summary'} with your first message.${got?.words ? ` CAREFUL: ${got.words}` : ''}`, isSaid: true }
     } catch (error) {
-      host.log(`${this.explain(error)}${isCoded ? ` The code is in ${code?.dir}.` : ''}`)
+      return not(`${this.explain(error)}${isCoded ? ` The code is in ${code?.dir}.` : ''}`)
     } finally {
       this.cloning = null
       this.pending = null
       await this.draw().catch(() => {})
     }
+  }
+
+  /** The app as it is now: its areas and its sessions. */
+  private async base(): Promise<Base> {
+    const app = await this.appBinding()
+    const ws = this.space(app)
+    const main = (await ws.fetch()).get('main')
+    if (main === undefined) throw new GitError(`the app "${app.app}" has no main branch yet`)
+    const [files, names, specs] = await Promise.all([ws.list(main, 'workflows'), ws.grep(main, 'workflows', ['^name:', '^description:']), ws.grep(main, 'experiments', ['^id:', '^title:', '^status:', '^workflow:'])])
+    const of = (rows: typeof names, path: string, key: string) => plain(rows.find(r => r.path === path && r.line.startsWith(`${key}:`))?.line.slice(key.length + 1).trim().replace(/^(["'])(.*)\1$/, '$2'), 200)
+    const ids = (paths: readonly string[]) => paths.filter(f => f.endsWith('.yaml')).map(f => f.slice(0, -5)).filter(isSlug)
+    return {
+      app, ws, main,
+      areas: ids(files).map(id => ({ id, name: [of(names, `workflows/${id}.yaml`, 'name'), of(names, `workflows/${id}.yaml`, 'description')].filter(Boolean).join('. ') })),
+      sessions: ids([...new Set(specs.map(r => r.path.replace(/^experiments\//, '')))]).map(id => {
+        const path = `experiments/${id}.yaml`
+        return { id, title: of(specs, path, 'title') || id, area: of(specs, path, 'workflow'), isActive: of(specs, path, 'status') === 'active' }
+      }),
+    }
+  }
+
+  /** Writes the new session to the app. Its title was checked before. */
+  private async publishSession({ app, ws, main }: Base, title: string, area: string, isAuto: boolean): Promise<Binding> {
+    let id = ''
+    await ws.publish('main', async now => {
+      const parent = now.get('main') ?? main
+      id = freeName(slugify(title), await ws.list(parent, 'experiments'), now)
+      const text = [
+        '# yaml-language-server: $schema=https://xp.io/schemas/app.v2.json',
+        `id: ${id}`, `title: ${JSON.stringify(title)}`, `workflow: ${area}`, `question: ${JSON.stringify(title)}`, 'status: active', ...(isAuto ? ['made_by: auto'] : []), 'versions: []', '',
+      ].join('\n')
+      assertClean(text, { entropy: false })
+      return ws.commit([parent], { [`experiments/${id}.yaml`]: text }, `new session: ${id}\n`)
+    })
+    return { ref: `experiment:${app.app}/${id}`, app: app.app, experiment: id, workflow: area, cloneUrl: app.cloneUrl }
+  }
+
+  /** A conversation works on this session from now on. */
+  private async takeOn(sessionId: string, binding: Binding): Promise<void> {
+    if (sessionId !== this.sessionId) { await this.bind(sessionId, binding); return }
+    if (this.binding !== null && this.isDirty) await this.saveBounded(8_000)
+    await this.bind(sessionId, binding)
+    this.binding = binding
+    this.lastSummary = 0 // a first summary at the next chance
+    this.prsDue = 0
+    void this.save(false)
+    this.naming = this.nameIt().catch(() => {})
+    await this.draw()
+  }
+
+  /** Takes a session back that made itself: its file, its branch, and the folders that hold no work. Null when Lumid did not answer. */
+  private async undo(sessionId: string, binding: Binding): Promise<string | null> {
+    const { store } = this.host
+    const { experiment } = binding
+    const isHere = () => sessionId === this.sessionId
+    if (isHere() && (this.prs.length > 0 || await this.talk.isPushed())) return `${experiment} has work at GitHub already, so it stays. /lumid:done finishes it.`
+    if (isHere()) this.binding = null // no new save begins
+    await store.delete(`bind:${sessionId}`)
+    let isGone = false
+    this.saving = this.saving.then(async () => { // after a save that is under way, which would bring the branch back
+      const ws = this.space(binding)
+      await ws.publish('main', async heads => {
+        const main = heads.get('main')
+        return main === undefined || await ws.read(main, `experiments/${experiment}.yaml`) === null ? null : ws.commit([main], { [`experiments/${experiment}.yaml`]: null }, `undo: ${experiment}\n`)
+      })
+      if ((await ws.fetch()).has(`cc/${experiment}`)) await ws.drop(`cc/${experiment}`)
+      isGone = true
+    }).catch(() => {})
+    await this.saving
+    if (!isGone) {
+      await this.bind(sessionId, binding)
+      if (isHere()) this.binding = binding
+      return null
+    }
+    await store.delete(`pending:${sessionId}`)
+    const kept = isHere() ? await this.talk.clear(sessionId) : []
+    // The name may still wait for the turn to end.
+    void this.naming.then(() => (isHere() && this.binding === null && this.name === experiment ? this.unname() : undefined)).catch(() => {})
+    await this.draw()
+    return `The session ${experiment} is gone, and this conversation makes no new one by itself.${kept.length > 0 ? ` There is work in ${kept.join(', ')}, so that stays.` : ''}`
   }
 
   private async create(args: string): Promise<string> {
@@ -885,26 +1185,23 @@ export class Runtime {
     if (!isSlug(wanted)) return 'The title needs at least one letter or digit (a-z, 0-9).'
     if ((await clean(t => host.session.redact(t), title)) !== title) return 'The title looks like it holds a password or key, so nothing was created.'
 
-    const app = await this.appBinding()
-    const ws = this.space(app)
-    const heads = await ws.fetch()
-    const main = heads.get('main')
-    if (main === undefined) return `The app "${app.app}" has no main branch yet.`
-    const areas = (await ws.list(main, 'workflows')).filter(f => f.endsWith('.yaml')).map(f => f.slice(0, -5)).filter(isSlug)
+    const base = await this.base()
+    const { app, ws, main } = base
+    const areas = base.areas.map(a => a.id)
     let area = m?.[1] ?? (areas.length === 1 ? areas[0] : undefined)
     if (area === undefined && areas.length >= 2 && areas.length <= 4) {
       area = await this.ask('Which area does this belong to?', areas)
       if (area === '') return 'Nothing was created.'
     }
+    // More than a dialog can offer: the small model picks one, and the question below names it.
+    if (area === undefined && areas.length > 4) area = (await decide(host, base, [title], true).catch(() => null))?.area
     if (area === undefined || !areas.includes(area)) {
       return areas.length === 0 ? `The app "${app.app}" has no areas yet.` : `Name an area: /lumid:new ${title} --area <${areas.join(' | ')}>`
     }
 
     const root = await host.session.root()
     const repo = await readRepo(host, root)
-    const taken = new Set((await ws.list(main, 'experiments')).map(f => f.replace(/\.yaml$/, '')))
-    const free = (used: Set<string>) => { let id = wanted; for (let i = 2; used.has(id) || heads.has(`cc/${id}`); i++) id = `${wanted}-${i}`; return id }
-    let id = free(taken)
+    const id = freeName(wanted, await ws.list(main, 'experiments'), await ws.heads())
     const folder = repo === null ? '' : `${repo.dir}-wt-${id}`
     const WITH = 'Create, with a worktree'
     const HERE = 'Create, for this terminal'
@@ -915,31 +1212,20 @@ export class Runtime {
     if (choice !== WITH && choice !== HERE) return 'Nothing was created.'
     if (choice === WITH && (await host.fs.exists(folder))) return `The folder ${folder} already exists, so nothing was created.`
 
-    await ws.publish('main', async now => {
-      const parent = now.get('main') ?? main
-      id = free(new Set((await ws.list(parent, 'experiments')).map(f => f.replace(/\.yaml$/, ''))))
-      const text = [
-        '# yaml-language-server: $schema=https://xp.io/schemas/app.v2.json',
-        `id: ${id}`, `title: ${JSON.stringify(title)}`, `workflow: ${area}`, `question: ${JSON.stringify(title)}`, 'status: active', 'versions: []', '',
-      ].join('\n')
-      assertClean(text, { entropy: false })
-      return ws.commit([parent], { [`experiments/${id}.yaml`]: text }, `new session: ${id}\n`)
-    })
-    const binding: Binding = { ref: `experiment:${app.app}/${id}`, app: app.app, experiment: id, workflow: area, cloneUrl: app.cloneUrl }
+    const binding = await this.publishSession(base, title, area, false)
+    return choice === HERE ? this.createdHere(binding, repo === null) : this.createdApart(binding, repo?.dir ?? '')
+  }
 
-    if (choice === HERE) {
-      if (this.binding !== null && this.isDirty) await this.saveBounded(8_000)
-      await this.bind(this.sessionId, binding)
-      this.binding = binding
-      this.lastSummary = 0 // a first summary at the next chance
-      this.prsDue = 0
-      void this.save(false)
-      void this.nameIt().catch(() => {})
-      await this.draw()
-      return `Created ${id}. This terminal now works on it.`
-    }
-    const dir = `${repo?.dir}-wt-${id}`
-    const made = await host.process.run(['git', '-C', repo?.dir ?? '', 'worktree', 'add', '-b', id, dir], { cwd: '/', timeoutMs: 120_000 }).catch(() => null)
+  private async createdHere(binding: Binding, isLoose: boolean): Promise<string> {
+    await this.takeOn(this.sessionId, binding)
+    return `Created ${binding.experiment}. This terminal now works on it.${isLoose && this.section !== '' ? ' Say what you want: Claude finds the repositories and makes a folder for each.' : ''}`
+  }
+
+  private async createdApart(binding: Binding, repoDir: string): Promise<string> {
+    const { host } = this
+    const id = binding.experiment
+    const dir = `${repoDir}-wt-${id}`
+    const made = await host.process.run(['git', '-C', repoDir, 'worktree', 'add', '-b', id, dir], { cwd: '/', timeoutMs: 120_000 }).catch(() => null)
     if (made === null || made.exitCode !== 0) return `Created ${id}, but git could not make the worktree. ${plain(made?.stderr, 300)}`
     if (this.binding === null) {
       // Nothing to paste: this conversation takes the session on and moves into its folder.
